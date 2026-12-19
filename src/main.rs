@@ -558,7 +558,11 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     let watchdog = driver
         .watchdog()
         .map_err(|e| format!("cannot query watchdog: {e}"))?;
-    log!("daemon: watchdog timeout {}s", watchdog.timeout);
+    log!(
+        "daemon: watchdog timeout {}s, initial countdown {}s",
+        watchdog.timeout,
+        watchdog.countdown
+    );
     let pinging = Arc::new(AtomicBool::new(true));
     let ping_failed = Arc::new(AtomicBool::new(false));
     let pinger = (watchdog.timeout > 0).then(|| {
@@ -567,14 +571,34 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
         std::thread::spawn(move || {
             let mut failures = 0;
             while pinging.load(Ordering::Relaxed) {
-                if driver.ping().is_err() {
-                    failures += 1;
-                    if failures > 3 {
-                        ping_failed.store(true, Ordering::Relaxed);
-                        return;
+                let ping_started = Instant::now();
+                match driver.ping() {
+                    Ok(()) => {
+                        let elapsed = ping_started.elapsed();
+                        if failures > 0 {
+                            log!(
+                                "daemon: driver ping recovered after {failures} consecutive failure(s)"
+                            );
+                        }
+                        if elapsed >= Duration::from_millis(100) {
+                            log!("daemon: slow driver ping completed in {elapsed:?}");
+                        }
+                        failures = 0;
                     }
-                } else {
-                    failures = 0;
+                    Err(error) => {
+                        failures += 1;
+                        log!(
+                            "daemon: driver ping failed (consecutive={failures}, elapsed={:?}): {error}",
+                            ping_started.elapsed()
+                        );
+                        if failures > 3 {
+                            log!(
+                                "daemon: driver stopped answering after {failures} consecutive ping failures"
+                            );
+                            ping_failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                 }
                 std::thread::sleep(interval);
             }
@@ -803,6 +827,9 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     let mut exclusive_mismatch_since: Option<Instant> = None;
     let mut last_exclusive_repair: Option<Instant> = None;
     let mut topology_query_error_reported = false;
+    let mut last_observed_topology_signature: Option<String> = None;
+    let mut previous_repair_started: Option<Instant> = None;
+    let mut repair_count = 0u64;
 
     loop {
         let r = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
@@ -863,42 +890,66 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
             // The daemon maintains exclusivity. The Guardian only restores the
             // saved topology if the daemon fails or the session stops.
             if opts.exclusive {
-                match display::is_exclusive(added.adapter_luid, added.target_id) {
-                    Ok(true) => {
-                        exclusive_mismatch_since = None;
-                        last_exclusive_repair = None;
+                match display::inspect_topology(
+                    added.adapter_luid,
+                    added.target_id,
+                    opts.width,
+                    opts.height,
+                    opts.refresh_mhz,
+                ) {
+                    Ok(topology) => {
                         topology_query_error_reported = false;
-                    }
-                    Ok(false) => {
-                        topology_query_error_reported = false;
-                        let now = Instant::now();
-                        let mismatch_since = *exclusive_mismatch_since.get_or_insert(now);
-                        let repair_due = now.duration_since(mismatch_since)
-                            >= Duration::from_millis(750)
-                            && last_exclusive_repair.is_none_or(|last| {
-                                now.duration_since(last) >= Duration::from_secs(2)
-                            });
+                        if last_observed_topology_signature.as_deref()
+                            != Some(topology.signature.as_str())
+                        {
+                            log!("exclusive: observed topology change: {}", topology.summary);
+                            last_observed_topology_signature = Some(topology.signature.clone());
+                        }
 
-                        if repair_due {
-                            last_exclusive_repair = Some(now);
-                            log!("exclusive: topology drift detected; reapplying exclusive layout");
-                            match with_guardian_transition(
-                                guardian.as_ref(),
-                                "exclusive topology repair",
-                                || {
-                                    display::make_exclusive(added.adapter_luid, added.target_id)
-                                        .map_err(|error| error.to_string())
-                                },
-                            ) {
-                                Ok(()) => {
-                                    log!(
-                                        "exclusive: topology drift corrected; physical displays disabled"
-                                    );
-                                    exclusive_mismatch_since = None;
-                                    last_exclusive_repair = None;
-                                }
-                                Err(error) => {
-                                    log!("exclusive: topology repair failed: {error}");
+                        if topology.is_exclusive {
+                            exclusive_mismatch_since = None;
+                            last_exclusive_repair = None;
+                        } else {
+                            let now = Instant::now();
+                            let mismatch_since = *exclusive_mismatch_since.get_or_insert(now);
+                            let repair_due = now.duration_since(mismatch_since)
+                                >= Duration::from_millis(750)
+                                && last_exclusive_repair.is_none_or(|last| {
+                                    now.duration_since(last) >= Duration::from_secs(2)
+                                });
+
+                            if repair_due {
+                                last_exclusive_repair = Some(now);
+                                repair_count += 1;
+                                let interval_since_previous = previous_repair_started
+                                    .replace(now)
+                                    .map(|last| now.duration_since(last));
+                                log!(
+                                    "exclusive: topology drift detected; starting repair #{repair_count}; interval_since_previous={interval_since_previous:?}"
+                                );
+                                let repair_started = Instant::now();
+                                match with_guardian_transition(
+                                    guardian.as_ref(),
+                                    "exclusive topology repair",
+                                    || {
+                                        display::make_exclusive(added.adapter_luid, added.target_id)
+                                            .map_err(|error| error.to_string())
+                                    },
+                                ) {
+                                    Ok(()) => {
+                                        log!(
+                                            "exclusive: topology repair #{repair_count} completed in {:?}; physical displays disabled",
+                                            repair_started.elapsed()
+                                        );
+                                        exclusive_mismatch_since = None;
+                                        last_exclusive_repair = None;
+                                    }
+                                    Err(error) => {
+                                        log!(
+                                            "exclusive: topology repair #{repair_count} failed after {:?}: {error}",
+                                            repair_started.elapsed()
+                                        );
+                                    }
                                 }
                             }
                         }
