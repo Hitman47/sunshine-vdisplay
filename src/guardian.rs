@@ -21,7 +21,9 @@ use crate::logging;
 
 const HOTKEY_ID: c_int = 0x5644;
 const MOD_ALT_CONTROL_NOREPEAT: u32 = 0x4000 | 0x0001 | 0x0002;
+const MOD_ALT_CONTROL_SHIFT_NOREPEAT: u32 = MOD_ALT_CONTROL_NOREPEAT | 0x0004;
 const VK_F11: u32 = 0x7A;
+const VK_F12: u32 = 0x7B;
 const WM_HOTKEY: u32 = 0x0312;
 const PM_REMOVE: u32 = 0x0001;
 const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -82,6 +84,7 @@ unsafe extern "system" {
         wait_all: i32,
         milliseconds: u32,
     ) -> u32;
+    fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
@@ -141,6 +144,20 @@ impl Drop for TransitionGuard<'_> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Returns Windows unbiased interrupt time in nanoseconds since boot.
+/// Unlike QueryPerformanceCounter, this clock excludes system sleep and hibernation.
+fn unbiased_interrupt_time() -> Result<Duration, String> {
+    let mut ticks_100ns = 0u64;
+    let ok = unsafe { QueryUnbiasedInterruptTime(&mut ticks_100ns) };
+    if ok == 0 {
+        return Err(format!(
+            "QueryUnbiasedInterruptTime failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(Duration::from_nanos(ticks_100ns.saturating_mul(100)))
 }
 
 fn channel_names(session: &str) -> (String, String, String, String) {
@@ -584,31 +601,41 @@ fn run(args: &[String]) -> Result<(), String> {
         )?
     };
 
-    let registered = unsafe {
-        RegisterHotKey(
-            std::ptr::null_mut(),
-            HOTKEY_ID,
-            MOD_ALT_CONTROL_NOREPEAT,
-            VK_F11,
-        )
-    };
-    if registered == 0 {
+    // Keep the preferred emergency shortcut, but fall back when another
+    // application has already registered it. A collision must not prevent
+    // the guardian's automatic heartbeat/process recovery from starting.
+    let candidates = [
+        (MOD_ALT_CONTROL_NOREPEAT, VK_F11, "Ctrl+Alt+F11"),
+        (MOD_ALT_CONTROL_NOREPEAT, VK_F12, "Ctrl+Alt+F12"),
+        (MOD_ALT_CONTROL_SHIFT_NOREPEAT, VK_F11, "Ctrl+Alt+Shift+F11"),
+        (MOD_ALT_CONTROL_SHIFT_NOREPEAT, VK_F12, "Ctrl+Alt+Shift+F12"),
+    ];
+    let mut selected_hotkey = None;
+    for (modifiers, virtual_key, name) in candidates {
+        let registered =
+            unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, virtual_key) };
+        if registered != 0 {
+            selected_hotkey = Some(name);
+            break;
+        }
+    }
+    let Some(hotkey_name) = selected_hotkey else {
         return Err(format!(
-            "cannot register Ctrl+Alt+F11 emergency hotkey: {}",
+            "cannot register any emergency hotkey fallback: {}",
             std::io::Error::last_os_error()
         ));
-    }
+    };
     let hotkey = HotkeyGuard(true);
+    let mut last_heartbeat = unbiased_interrupt_time()?;
 
     writeln!(std::io::stdout(), "READY").map_err(|e| e.to_string())?;
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     crate::log!(
-        "guardian: armed; hotkey Ctrl+Alt+F11; heartbeat timeout {}s; daemon PID {}",
+        "guardian: armed; hotkey {hotkey_name}; heartbeat timeout {}s; daemon PID {}",
         HEARTBEAT_TIMEOUT.as_secs(),
         daemon_pid
     );
 
-    let mut last_heartbeat = Instant::now();
     let handles = [parent.raw(), heartbeat.raw(), restore.raw()];
     let restore_reason = 'guardian: loop {
         // RegisterHotKey(NULL, ...) posts WM_HOTKEY to this thread's message
@@ -633,7 +660,15 @@ fn run(args: &[String]) -> Result<(), String> {
         };
         match wait {
             WAIT_OBJECT_0 => break "daemon process exited",
-            x if x == WAIT_OBJECT_0 + 1 => last_heartbeat = Instant::now(),
+            x if x == WAIT_OBJECT_0 + 1 => {
+                last_heartbeat = match unbiased_interrupt_time() {
+                    Ok(now) => now,
+                    Err(error) => {
+                        crate::log!("guardian: cannot read heartbeat clock: {error}");
+                        break 'guardian "heartbeat clock failure";
+                    }
+                };
+            }
             x if x == WAIT_OBJECT_0 + 2 => break "daemon requested restoration",
             WAIT_TIMEOUT => {}
             WAIT_FAILED => {
@@ -649,7 +684,14 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if last_heartbeat.elapsed() >= HEARTBEAT_TIMEOUT {
+        let now = match unbiased_interrupt_time() {
+            Ok(now) => now,
+            Err(error) => {
+                crate::log!("guardian: cannot read heartbeat clock: {error}");
+                break 'guardian "heartbeat clock failure";
+            }
+        };
+        if now.saturating_sub(last_heartbeat) >= HEARTBEAT_TIMEOUT {
             break "daemon heartbeat timed out";
         }
     };
@@ -773,7 +815,9 @@ fn restore_until_verified(driver: &Driver, guid: GUID, snapshot: &Config) -> Res
         }
 
         let mut candidate = snapshot.clone();
-        match candidate.apply(windows::Win32::Devices::Display::SET_DISPLAY_CONFIG_FLAGS(0)) {
+        match candidate.apply(windows::Win32::Devices::Display::SET_DISPLAY_CONFIG_FLAGS(
+            0,
+        )) {
             Ok(()) => crate::log!("guardian: applied saved topology (attempt {attempt})"),
             Err(error) => {
                 crate::log!("guardian: topology restore attempt {attempt} failed: {error}")

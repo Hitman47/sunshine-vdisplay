@@ -24,7 +24,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Console::{
@@ -797,6 +797,13 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     });
     let mut handles: Vec<HANDLE> = vec![stop.0];
     handles.extend(watched.as_ref().map(|h| h.0));
+
+    // Games can change the active display topology when they exit. Keep the
+    // virtual display exclusive for the lifetime of the streaming session.
+    let mut exclusive_mismatch_since: Option<Instant> = None;
+    let mut last_exclusive_repair: Option<Instant> = None;
+    let mut topology_query_error_reported = false;
+
     loop {
         let r = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
         if r == WAIT_OBJECT_0 {
@@ -850,6 +857,57 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                             "guardian: process status check failed: {error}; ending exclusive session"
                         );
                         break;
+                    }
+                }
+            }
+            // The daemon maintains exclusivity. The Guardian only restores the
+            // saved topology if the daemon fails or the session stops.
+            if opts.exclusive {
+                match display::is_exclusive(added.adapter_luid, added.target_id) {
+                    Ok(true) => {
+                        exclusive_mismatch_since = None;
+                        last_exclusive_repair = None;
+                        topology_query_error_reported = false;
+                    }
+                    Ok(false) => {
+                        topology_query_error_reported = false;
+                        let now = Instant::now();
+                        let mismatch_since = *exclusive_mismatch_since.get_or_insert(now);
+                        let repair_due = now.duration_since(mismatch_since)
+                            >= Duration::from_millis(750)
+                            && last_exclusive_repair.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_secs(2)
+                            });
+
+                        if repair_due {
+                            last_exclusive_repair = Some(now);
+                            log!("exclusive: topology drift detected; reapplying exclusive layout");
+                            match with_guardian_transition(
+                                guardian.as_ref(),
+                                "exclusive topology repair",
+                                || {
+                                    display::make_exclusive(added.adapter_luid, added.target_id)
+                                        .map_err(|error| error.to_string())
+                                },
+                            ) {
+                                Ok(()) => {
+                                    log!(
+                                        "exclusive: topology drift corrected; physical displays disabled"
+                                    );
+                                    exclusive_mismatch_since = None;
+                                    last_exclusive_repair = None;
+                                }
+                                Err(error) => {
+                                    log!("exclusive: topology repair failed: {error}");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if !topology_query_error_reported {
+                            log!("exclusive: cannot inspect active display topology: {error}");
+                            topology_query_error_reported = true;
+                        }
                     }
                 }
             }
