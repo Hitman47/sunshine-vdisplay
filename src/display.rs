@@ -798,6 +798,15 @@ pub fn set_primary(adapter: LUID, target_id: u32) -> Result<(), String> {
     cfg.apply(SDC_ALLOW_CHANGES)
 }
 
+/// Returns whether the virtual display is the only active display path.
+///
+/// This read-only check is used by the daemon to detect topology changes
+/// without making the emergency Guardian responsible for enforcing exclusivity.
+pub fn is_exclusive(adapter: LUID, target_id: u32) -> Result<bool, String> {
+    let cfg = Config::query()?;
+    Ok(cfg.paths.len() == 1 && cfg.path_index_by_target(adapter, target_id).is_some())
+}
+
 /// Deactivates every display except the virtual one, then verifies the resulting topology.
 pub fn make_exclusive(adapter: LUID, target_id: u32) -> Result<(), String> {
     let mut cfg = Config::query()?;
