@@ -118,7 +118,7 @@ Optional deeper capture:
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 `
   -DurationSeconds 300 `
-  -PresentMonPath "C:\Tools\PresentMon-2.3.1-x64.exe" `
+  -PresentMonPath "C:\Tools\PresentMon.exe" `
   -EnableWpr
 ```
 
@@ -129,8 +129,8 @@ The output directory contains separate CSVs for process, GPU engine, network ada
 During a reproduction, add timestamped markers from a second PowerShell window when a relevant event occurs. This makes it possible to correlate your observations with the host measurements:
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\mark-diagnostic.ps1 `
-  -CaptureDirectory .\\diagnostics\\vdisplay-YYYYMMDD-HHMMSS `
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\mark-diagnostic.ps1 `
+  -CaptureDirectory .\diagnostics\vdisplay-YYYYMMDD-HHMMSS `
   -Label "Big Picture opened" `
   -Notes "Moonlight started stuttering"
 ```
