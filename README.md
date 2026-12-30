@@ -126,6 +126,17 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 
 
 The output directory contains separate CSVs for process, GPU engine, network adapter, TCP stack and connection samples, plus event exports, copied application logs, an inventory manifest and (when enabled) PresentMon CSV / WPR ETL. The collector does not modify display settings, driver configuration, HAGS or Sunshine settings.
 
+During a reproduction, add timestamped markers from a second PowerShell window when a relevant event occurs. This makes it possible to correlate your observations with the host measurements:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\mark-diagnostic.ps1 `
+  -CaptureDirectory .\\diagnostics\\vdisplay-YYYYMMDD-HHMMSS `
+  -Label "Big Picture opened" `
+  -Notes "Moonlight started stuttering"
+```
+
+Useful labels include `Big Picture opened`, `visible freeze`, `stream disconnected`, `stream reconnected`, `Big Picture closed` and `game started`. The marker is written to `markers.csv` in the capture directory.
+
 Some fields may reveal private information: process window titles, machine/account name, adapter details, local/remote IP addresses, Sunshine logs and Windows event messages. Review the bundle before sharing it.
 
 
