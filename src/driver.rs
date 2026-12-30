@@ -108,11 +108,19 @@ impl Driver {
             .map_err(|e| format!("cannot query driver protocol version: {e}"))?;
         // Same rule as SUDOVDA::isProtocolCompatible
         if version.major != PROTOCOL_MAJOR || PROTOCOL_MINOR > version.minor {
+            crate::logging::event(
+                "driver.protocol_incompatible",
+                &format!("actual={}.{}.{} expected_major={} minimum_minor={}", version.major, version.minor, version.incremental, PROTOCOL_MAJOR, PROTOCOL_MINOR),
+            );
             return Err(format!(
                 "incompatible SudoVDA driver protocol {}.{}.{} (expected {PROTOCOL_MAJOR}.{PROTOCOL_MINOR}.x)",
                 version.major, version.minor, version.incremental
             ));
         }
+        crate::logging::event(
+            "driver.protocol_compatible",
+            &format!("major={} minor={} incremental={} test_build={}", version.major, version.minor, version.incremental, version.test_build),
+        );
         Ok(driver)
     }
 
@@ -225,6 +233,16 @@ fn copy_cstr(dst: &mut [u8; 14], src: &str) {
 }
 
 pub fn find_device_path() -> Result<Vec<u16>, String> {
+    let started = Instant::now();
+    let result = find_device_path_inner();
+    crate::logging::event(
+        "driver.find_device_interface",
+        &format!("elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "found" } else { "not_found_or_error" }, result.as_ref().err()),
+    );
+    result
+}
+
+fn find_device_path_inner() -> Result<Vec<u16>, String> {
     unsafe {
         let set = SetupDiGetClassDevsW(
             Some(&SUVDA_INTERFACE_GUID),
