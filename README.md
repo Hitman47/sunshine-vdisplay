@@ -111,7 +111,7 @@ For a complete reproduction capture, start the PowerShell collector before conne
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 -DurationSeconds 300
 ```
 
-The collector samples relevant processes (Sunshine, DWM, WUDFHost, Steam/CEF and known launchers), their CPU time, memory, handles and threads; GPU Engine utilization where Windows exposes the counters; network-adapter throughput/errors/discards; system TCP retransmission deltas; and Sunshine TCP/UDP endpoints. It also collects relevant Windows System/Application events, the VDD log and JSONL telemetry, and any Sunshine log found in common locations.
+The collector samples relevant processes plus the top CPU consumers, their CPU time, memory, handles and threads; Windows GPU Engine utilization; and, when `nvidia-smi` is available, GPU utilization, memory, encoder/decoder use, clocks, temperature and power. It records network-adapter throughput, link status/speed and errors/discards; system TCP retransmission deltas; Sunshine TCP/UDP endpoints; and relevant display, GPU, driver, WHEA and network events. It also collects relevant Windows System/Application events, the VDD log and JSONL telemetry, and any Sunshine log found in common locations.
 
 Optional deeper capture:
 
@@ -124,7 +124,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 
 
 `-PresentMonPath` starts PresentMon for Sunshine, DWM, Steam, Steam WebHelper, Hydra and RecompLauncher. `-EnableWpr` attempts a file-mode ETW capture using the available GeneralProfile, GPU and Network WPR profiles. WPR can require an elevated PowerShell session. Keep ETW captures short; their size and overhead depend on enabled profiles.
 
-The output directory contains separate CSVs for process, GPU engine, network adapter, TCP stack and connection samples, plus event exports, copied application logs, an inventory manifest and (when enabled) PresentMon CSV / WPR ETL. The collector does not modify display settings, driver configuration, HAGS or Sunshine settings.
+The output directory contains separate CSVs for process, GPU Engine, NVIDIA-SMI, network adapter, TCP stack and connection samples, plus event exports, copied application logs, an inventory manifest and (when enabled) PresentMon CSV / WPR ETL. The collector does not modify display settings, driver configuration, HAGS or Sunshine settings.
 
 During a reproduction, add timestamped markers from a second PowerShell window when a relevant event occurs. This makes it possible to correlate your observations with the host measurements:
 
