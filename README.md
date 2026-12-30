@@ -82,12 +82,52 @@ Defaults are taken from the `SUNSHINE_CLIENT_*` environment variables that Sunsh
 | `--id <text>` | Stable identity used to derive the monitor GUID | `--name` |
 | `--adapter <gpu>` | Render GPU by name, e.g. `"NVIDIA GeForce RTX 4090"` | system default |
 | `--no-watch` | Don't remove the display automatically when `sunshine.exe` exits | off |
+| `--diagnostics` | Record verbose watchdog, daemon-loop and topology timing telemetry | off |
 
 Passing the values explicitly is equivalent:
 
 ```
 cmd /C "C:\Tools\vdisplay.exe start --width %SUNSHINE_CLIENT_WIDTH% --height %SUNSHINE_CLIENT_HEIGHT% --fps %SUNSHINE_CLIENT_FPS% --hdr %SUNSHINE_CLIENT_HDR% --name "%SUNSHINE_CLIENT_NAME%" --primary"
 ```
+
+## Diagnostics and performance capture
+
+Every daemon session writes two files beside vdisplay.exe (or to %TEMP% if the executable directory is not writable):
+
+- `vdisplay.log`: human-readable lifecycle and warning log, with wall-clock and monotonic timestamps.
+- `vdisplay-telemetry.jsonl`: structured JSONL events with a per-process sequence number, wall-clock timestamp, monotonic microseconds, PID, event name and details. It rotates at 20 MiB; the previous file is retained as `vdisplay-telemetry.jsonl.old`.
+
+The structured stream records SudoVDA IOCTL durations and outcomes, watchdog state and ping failures, Windows display-configuration query/apply timings, mode/primary/HDR/exclusive operations, topology changes and repairs, daemon-loop stalls, guardian/session transitions and teardown timing. The normal telemetry is intentionally low-volume. Add `--diagnostics` to also record each control-loop wait, per-second topology checks, watchdog ping intervals and scheduler jitter.
+
+Example Sunshine preparation command:
+
+```
+C:\Tools\vdisplay.exe start --exclusive --diagnostics --id Steamdeck-Exclusive-v3
+```
+
+For a complete reproduction capture, start the PowerShell collector before connecting Moonlight:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 -DurationSeconds 300
+```
+
+The collector samples relevant processes (Sunshine, DWM, WUDFHost, Steam/CEF and known launchers), their CPU time, memory, handles and threads; GPU Engine utilization where Windows exposes the counters; network-adapter throughput/errors/discards; system TCP retransmission deltas; and Sunshine TCP/UDP endpoints. It also collects relevant Windows System/Application events, the VDD log and JSONL telemetry, and any Sunshine log found in common locations.
+
+Optional deeper capture:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 `
+  -DurationSeconds 300 `
+  -PresentMonPath "C:\Tools\PresentMon-2.3.1-x64.exe" `
+  -EnableWpr
+```
+
+`-PresentMonPath` starts PresentMon for Sunshine, DWM, Steam, Steam WebHelper, Hydra and RecompLauncher. `-EnableWpr` attempts a file-mode ETW capture using the available GeneralProfile, GPU and Network WPR profiles. WPR can require an elevated PowerShell session. Keep ETW captures short; their size and overhead depend on enabled profiles.
+
+The output directory contains separate CSVs for process, GPU engine, network adapter, TCP stack and connection samples, plus event exports, copied application logs, an inventory manifest and (when enabled) PresentMon CSV / WPR ETL. The collector does not modify display settings, driver configuration, HAGS or Sunshine settings.
+
+Some fields may reveal private information: process window titles, machine/account name, adapter details, local/remote IP addresses, Sunshine logs and Windows event messages. Review the bundle before sharing it.
+
 
 ## How it works
 
