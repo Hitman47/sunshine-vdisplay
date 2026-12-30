@@ -54,12 +54,52 @@ $wprStarted = $false
 $wprExe = Join-Path $env:SystemRoot "System32\wpr.exe"
 
 function Get-TargetProcesses {
+    # Do not sort live System.Diagnostics.Process objects by CPU directly.
+    # Their CPU getter can throw (for example, when a process exits while
+    # PowerShell is reading TotalProcessorTime). Read each value defensively,
+    # then sort plain numeric records instead.
     $named = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
-    $topCpu = @(Get-Process -ErrorAction SilentlyContinue |
-        Sort-Object -Property CPU -Descending |
-        Select-Object -First 16)
-    $combined = @($named) + @($topCpu)
-    $combined | Sort-Object -Property Id -Unique
+    $cpuCandidates = @(
+        foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                $cpuSeconds = $process.CPU
+                if ($null -ne $cpuSeconds) {
+                    [pscustomobject]@{
+                        CpuSeconds = [double]$cpuSeconds
+                        Process = $process
+                    }
+                }
+            }
+            catch {
+                # Process exited or CPU time could not be queried; skip it.
+            }
+        }
+    )
+
+    $topCpu = @(
+        $cpuCandidates |
+            Sort-Object -Property CpuSeconds -Descending |
+            Select-Object -First 16 |
+            ForEach-Object { $_.Process }
+    )
+
+    # Deduplicate by the cached process ID without sorting Process objects.
+    $byId = @{}
+    foreach ($process in (@($named) + @($topCpu))) {
+        try {
+            $processId = [int]$process.Id
+            if (-not $byId.ContainsKey($processId)) {
+                $byId[$processId] = $process
+            }
+        }
+        catch {
+            # Process disappeared while building the sample list.
+        }
+    }
+
+    foreach ($processId in $byId.Keys) {
+        $byId[$processId]
+    }
 }
 
 function Write-CollectorLog {
