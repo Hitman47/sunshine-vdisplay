@@ -268,11 +268,16 @@ fn find_sunshine_ancestor() -> Option<u32> {
 }
 
 fn cmd_start(args: &[String]) -> Result<(), String> {
+    let command_started = Instant::now();
     let mut opts = parse_options(args)?;
     logging::event("command.start", &format!("options={opts:?}"));
     if opts.watch && opts.watch_pid.is_none() {
         opts.watch_pid = find_sunshine_ancestor();
     }
+    logging::event(
+        "command.start_context",
+        &format!("watch_pid={:?} name={} id={} client_width={} client_height={} client_fps={} client_hdr={}", opts.watch_pid, opts.name, opts.id, env("SUNSHINE_CLIENT_WIDTH").unwrap_or_default(), env("SUNSHINE_CLIENT_HEIGHT").unwrap_or_default(), env("SUNSHINE_CLIENT_FPS").unwrap_or_default(), env("SUNSHINE_CLIENT_HDR").unwrap_or_default()),
+    );
     log!("start: {opts:?}");
 
     if ipc::stop_daemon(15_000)? {
@@ -297,9 +302,17 @@ fn cmd_start(args: &[String]) -> Result<(), String> {
     };
     let base = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).0;
     // Break away from any job object so the caller can't take the daemon down with it.
+    let spawn_started = Instant::now();
     let mut child = spawn(base | CREATE_BREAKAWAY_FROM_JOB.0)
         .or_else(|_| spawn(base))
-        .map_err(|e| format!("failed to spawn daemon: {e}"))?;
+        .map_err(|e| {
+            logging::event("daemon.spawn_failed", &format!("elapsed_ms={} error={e}", spawn_started.elapsed().as_millis()));
+            format!("failed to spawn daemon: {e}")
+        })?;
+    logging::event(
+        "daemon.spawned",
+        &format!("pid={} elapsed_ms={}", child.id(), spawn_started.elapsed().as_millis()),
+    );
 
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -308,17 +321,35 @@ fn cmd_start(args: &[String]) -> Result<(), String> {
         let _ = BufReader::new(stdout).read_line(&mut line);
         let _ = tx.send(line);
     });
-    let line = rx
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(|_| "timed out waiting for the virtual display".to_string())?;
+    let ready_wait_started = Instant::now();
+    let line = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(line) => line,
+        Err(error) => {
+            logging::event(
+                "daemon.ready_timeout",
+                &format!("pid={} timeout_ms=30000 elapsed_ms={} receive_error={error}", child.id(), ready_wait_started.elapsed().as_millis()),
+            );
+            return Err("timed out waiting for the virtual display".to_string());
+        }
+    };
     let line = line.trim();
+    logging::event(
+        "daemon.ready_message",
+        &format!("pid={} elapsed_ms={} message={line}", child.id(), ready_wait_started.elapsed().as_millis()),
+    );
     if let Some(name) = line.strip_prefix("READY ") {
         log!("virtual display ready: {name}");
         println!("{name}");
+        logging::event(
+            "command.start_complete",
+            &format!("total_elapsed_ms={} daemon_pid={} display={name}", command_started.elapsed().as_millis(), child.id()),
+        );
         Ok(())
     } else if let Some(err) = line.strip_prefix("ERROR ") {
+        logging::event("command.start_failed", &format!("total_elapsed_ms={} daemon_pid={} error={err}", command_started.elapsed().as_millis(), child.id()));
         Err(err.to_string())
     } else {
+        logging::event("command.start_failed", &format!("total_elapsed_ms={} daemon_pid={} unexpected_message={line}", command_started.elapsed().as_millis(), child.id()));
         Err(format!(
             "daemon exited unexpectedly (see {})",
             logging::path().display()
@@ -381,6 +412,20 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
 }
 
 fn with_guardian_transition<T>(
+    guardian: Option<&Guardian>,
+    operation: &str,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let started = Instant::now();
+    let result = with_guardian_transition_inner(guardian, operation, action);
+    logging::event(
+        "guardian.display_transition",
+        &format!("operation={operation} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+fn with_guardian_transition_inner<T>(
     guardian: Option<&Guardian>,
     operation: &str,
     action: impl FnOnce() -> Result<T, String>,
@@ -858,10 +903,12 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
         match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
             Ok(h) => {
                 log!("daemon: watching sunshine.exe (pid {pid})");
+                logging::event("session.sunshine_watch", &format!("pid={pid} outcome=watching"));
                 Some(Handle(h))
             }
             Err(e) => {
                 log!("daemon: cannot watch pid {pid}: {e}");
+                logging::event("session.sunshine_watch", &format!("pid={pid} outcome=open_failed error={e}"));
                 None
             }
         }
