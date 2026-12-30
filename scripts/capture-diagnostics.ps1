@@ -88,12 +88,24 @@ function Get-ProcessSamples {
             $elapsed = [Math]::Max(0.001, ($Now - $previous.Time).TotalSeconds)
             $cpuDelta = [Math]::Max(0.0, ($cpuSeconds - $previous.CpuSeconds))
             $cpuOneCorePct = [Math]::Round(100.0 * $cpuDelta / $elapsed, 2)
-            $cpuTotalPct = [Math]::Round($cpuOneCorePct / [Math]::Max(1, $env:NUMBER_OF_PROCESSORS), 2)
+            $cpuTotalPct = [Math]::Round($cpuOneCorePct / [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS), 2)
         }
 
         $current[$pidValue] = [pscustomobject]@{
             Time = $Now
             CpuSeconds = $cpuSeconds
+        }
+
+        try {
+            $workingSetMB = [Math]::Round($process.WorkingSet64 / 1MB, 1)
+            $privateMemoryMB = [Math]::Round($process.PrivateMemorySize64 / 1MB, 1)
+            $threadCount = $process.Threads.Count
+            $handleCount = $process.HandleCount
+            $windowTitle = $process.MainWindowTitle
+        }
+        catch {
+            Write-CollectorLog "WARN process $pidValue disappeared during sampling."
+            continue
         }
 
         $row = [pscustomobject]@{
@@ -104,11 +116,11 @@ function Get-ProcessSamples {
             CpuSeconds = [Math]::Round($cpuSeconds, 3)
             CpuOneCorePct = $cpuOneCorePct
             CpuTotalPct = $cpuTotalPct
-            WorkingSetMB = [Math]::Round($process.WorkingSet64 / 1MB, 1)
-            PrivateMemoryMB = [Math]::Round($process.PrivateMemorySize64 / 1MB, 1)
-            Threads = $process.Threads.Count
-            Handles = $process.HandleCount
-            MainWindowTitle = $process.MainWindowTitle
+            WorkingSetMB = $workingSetMB
+            PrivateMemoryMB = $privateMemoryMB
+            Threads = $threadCount
+            Handles = $handleCount
+            MainWindowTitle = $windowTitle
         }
         Export-Row -Path $processCsv -Row $row
     }
@@ -340,9 +352,14 @@ function Save-VDisplayLogs {
     if (-not (Test-Path -LiteralPath $VDisplayExe)) { return }
     $vdisplayDir = Split-Path -Parent $VDisplayExe
     foreach ($fileName in @("vdisplay.log", "vdisplay-telemetry.jsonl", "vdisplay.log.old", "vdisplay-telemetry.jsonl.old")) {
-        $source = Join-Path $vdisplayDir $fileName
-        if (Test-Path -LiteralPath $source) {
-            Copy-Item -LiteralPath $source -Destination (Join-Path $sessionDir $fileName) -Force
+        $candidates = @(
+            (Join-Path $vdisplayDir $fileName),
+            (Join-Path $env:TEMP $fileName)
+        )
+        foreach ($source in $candidates) {
+            if (Test-Path -LiteralPath $source) {
+                Copy-Item -LiteralPath $source -Destination (Join-Path $sessionDir $fileName) -Force
+            }
         }
     }
 }
@@ -465,8 +482,24 @@ try {
                 "--output_file", $presentMonOutput,
                 "--track_gpu_video"
             )
-            $presentMonProcess = Start-Process -FilePath $PresentMonPath -ArgumentList $presentMonArgs -PassThru -WindowStyle Hidden
-            Write-CollectorLog "PresentMon started (PID $($presentMonProcess.Id))."
+            $quotedPresentMonArgs = @($presentMonArgs | ForEach-Object {
+                $argument = [string]$_
+                if ($argument -match '[\s"]') {
+                    '"' + $argument.Replace('"', '\"') + '"'
+                }
+                else {
+                    $argument
+                }
+            })
+            $presentMonProcess = Start-Process -FilePath $PresentMonPath -ArgumentList $quotedPresentMonArgs -PassThru -WindowStyle Hidden
+            Start-Sleep -Milliseconds 250
+            if ($presentMonProcess.HasExited) {
+                Write-CollectorLog "WARN PresentMon exited immediately with code $($presentMonProcess.ExitCode). Check its version and command-line options."
+                $presentMonProcess = $null
+            }
+            else {
+                Write-CollectorLog "PresentMon started (PID $($presentMonProcess.Id))."
+            }
         }
         else {
             Write-CollectorLog "WARN PresentMon path does not exist: $PresentMonPath"
