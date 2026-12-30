@@ -35,7 +35,7 @@ pub fn elapsed_us() -> u128 {
     PROCESS_START.get_or_init(Instant::now).elapsed().as_micros()
 }
 
-/// `vdisplay.log` next to the executable if writable, otherwise in %TEMP%.
+/// Human-readable log next to the executable if writable, otherwise in %TEMP%.
 pub fn path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -52,8 +52,8 @@ pub fn path() -> &'static PathBuf {
     })
 }
 
-/// Structured, append-only JSONL telemetry. This is deliberately separate from the
-/// human-readable log so tools can correlate events without parsing prose.
+/// Structured, append-only JSONL telemetry. This is separate from prose logs so
+/// diagnostic tools can correlate events without parsing human-readable messages.
 pub fn telemetry_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -75,10 +75,10 @@ fn json_escape(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '"' => escaped.push_str("\\\""),
-            '\\\\' => escaped.push_str("\\\\\\\\"),
-            '\\n' => escaped.push_str("\\\\n"),
-            '\\r' => escaped.push_str("\\\\r"),
-            '\\t' => escaped.push_str("\\\\t"),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
             c if c.is_control() => escaped.push(' '),
             c => escaped.push(c),
         }
@@ -86,15 +86,14 @@ fn json_escape(value: &str) -> String {
     escaped
 }
 
-/// Records a single structured event. `details` is intentionally a string rather
-/// than arbitrary JSON so callers cannot accidentally emit malformed telemetry.
+/// Records one event. The details remain a string so callers cannot emit invalid JSON.
 pub fn event(name: &str, details: &str) {
     let _guard = TELEMETRY_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     let t = unsafe { GetLocalTime() };
     let seq = EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let elapsed = elapsed_us();
     let line = format!(
-        "{{\\"seq\\":{seq},\\"wall_time\\":\\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}\\",\\"elapsed_us\\":{elapsed},\\"pid\\":{},\\"event\\":\\"{}\\",\\"details\\":\\"{}\\"}}\\n",
+        "{{\"seq\":{seq},\"wall_time\":\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}\",\"elapsed_us\":{elapsed},\"pid\":{},\"event\":\"{}\",\"details\":\"{}\"}}\n",
         t.wYear,
         t.wMonth,
         t.wDay,
@@ -122,7 +121,7 @@ pub fn write(msg: &str) {
     let t = unsafe { GetLocalTime() };
     let elapsed = elapsed_us() as f64 / 1_000_000.0;
     let line = format!(
-        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] [+{:010.3}s] [{}] {msg}\\n",
+        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] [+{:010.3}s] [{}] {msg}\n",
         t.wYear,
         t.wMonth,
         t.wDay,
