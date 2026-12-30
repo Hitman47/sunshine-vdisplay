@@ -71,6 +71,7 @@ Options for start (defaults come from Sunshine's SUNSHINE_CLIENT_* variables):
   --id <text>           Stable identity used to derive the monitor GUID [--name]
   --adapter <gpu>       Render GPU by name, e.g. \"NVIDIA GeForce RTX 4090\"
   --no-watch            Don't tear down automatically when sunshine.exe exits
+  --diagnostics         Enable verbose timing, heartbeat and topology telemetry
 ";
 
 #[derive(Debug, Clone)]
@@ -86,6 +87,7 @@ struct Options {
     adapter: Option<String>,
     watch: bool,
     watch_pid: Option<u32>,
+    diagnostics: bool,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -121,8 +123,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut hdr = env("SUNSHINE_CLIENT_HDR").map(|v| v.eq_ignore_ascii_case("true"));
     let mut name = env("SUNSHINE_CLIENT_NAME");
     let mut id = None;
-    let (mut primary, mut exclusive, mut watch, mut adapter, mut watch_pid) =
-        (false, false, true, None, None);
+    let (mut primary, mut exclusive, mut watch, mut adapter, mut watch_pid, mut diagnostics) =
+        (false, false, true, None, None, false);
 
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
@@ -149,6 +151,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--adapter" => adapter = Some(value()?),
             "--no-watch" => watch = false,
             "--watch-pid" => watch_pid = Some(num(Some(value()?), 0)?),
+            "--diagnostics" => diagnostics = true,
             other => return Err(format!("unknown option: {other}")),
         }
     }
@@ -169,6 +172,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         adapter,
         watch,
         watch_pid,
+        diagnostics,
     })
 }
 
@@ -198,6 +202,9 @@ impl Options {
         }
         if self.exclusive {
             a.push("--exclusive".into());
+        }
+        if self.diagnostics {
+            a.push("--diagnostics".into());
         }
         if let Some(adapter) = &self.adapter {
             a.extend(["--adapter".into(), adapter.clone()]);
@@ -262,6 +269,7 @@ fn find_sunshine_ancestor() -> Option<u32> {
 
 fn cmd_start(args: &[String]) -> Result<(), String> {
     let mut opts = parse_options(args)?;
+    logging::event("command.start", &format!("options={opts:?}"));
     if opts.watch && opts.watch_pid.is_none() {
         opts.watch_pid = find_sunshine_ancestor();
     }
@@ -319,6 +327,7 @@ fn cmd_start(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_stop() -> Result<(), String> {
+    logging::event("command.stop", "stop_requested=true");
     if ipc::stop_daemon(15_000)? {
         log!("virtual display removed");
     } else if !remove_stale_display() {
@@ -363,6 +372,8 @@ fn remove_stale_display() -> bool {
 fn cmd_daemon(args: &[String]) -> Result<(), String> {
     logging::set_echo(false);
     let opts = parse_options(args)?;
+    logging::set_diagnostics(opts.diagnostics);
+    logging::event("daemon.process_start", &format!("version={VERSION} options={opts:?}"));
     run_daemon(&opts).inspect_err(|e| {
         // Before READY, `start` is reading our stdout; afterwards nobody is.
         let _ = writeln!(std::io::stdout(), "ERROR {e}");
@@ -550,6 +561,15 @@ fn teardown_session(
     }
 }
 fn run_daemon(opts: &Options) -> Result<(), String> {
+    let session_started = Instant::now();
+    logging::event(
+        "session.begin",
+        &format!(
+            "version={VERSION} width={} height={} refresh_mhz={} hdr={:?} primary={} exclusive={} diagnostics={} name={} id={} watch={} watch_pid={:?}",
+            opts.width, opts.height, opts.refresh_mhz, opts.hdr, opts.primary, opts.exclusive,
+            opts.diagnostics, opts.name, opts.id, opts.watch, opts.watch_pid
+        ),
+    );
     log!("daemon: vdisplay {VERSION}");
     let (_alive, stop) = ipc::daemon_objects()?;
     let driver = Arc::new(Driver::open()?);
@@ -568,40 +588,67 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     let pinger = (watchdog.timeout > 0).then(|| {
         let (driver, pinging, ping_failed) = (driver.clone(), pinging.clone(), ping_failed.clone());
         let interval = Duration::from_millis((watchdog.timeout as u64 * 1000 / 3).max(200));
+        let diagnostics = opts.diagnostics;
         std::thread::spawn(move || {
             let mut failures = 0;
+            let mut last_ping_started: Option<Instant> = None;
             while pinging.load(Ordering::Relaxed) {
                 let ping_started = Instant::now();
-                match driver.ping() {
+                let actual_gap_us = last_ping_started
+                    .replace(ping_started)
+                    .map(|last| ping_started.duration_since(last).as_micros());
+                let ping_result = driver.ping();
+                let elapsed = ping_started.elapsed();
+                match ping_result {
                     Ok(()) => {
-                        let elapsed = ping_started.elapsed();
                         if failures > 0 {
                             log!(
                                 "daemon: driver ping recovered after {failures} consecutive failure(s)"
                             );
+                            logging::event("watchdog.ping_recovered", &format!("previous_failures={failures}"));
                         }
                         if elapsed >= Duration::from_millis(100) {
                             log!("daemon: slow driver ping completed in {elapsed:?}");
                         }
                         failures = 0;
+                        if diagnostics || elapsed >= Duration::from_millis(25) {
+                            logging::event(
+                                "watchdog.ping_cycle",
+                                &format!("outcome=ok gap_us={actual_gap_us:?} ioctl_elapsed_us={}", elapsed.as_micros()),
+                            );
+                        }
                     }
                     Err(error) => {
                         failures += 1;
                         log!(
-                            "daemon: driver ping failed (consecutive={failures}, elapsed={:?}): {error}",
-                            ping_started.elapsed()
+                            "daemon: driver ping failed (consecutive={failures}, elapsed={elapsed:?}): {error}"
+                        );
+                        logging::event(
+                            "watchdog.ping_cycle",
+                            &format!("outcome=error consecutive_failures={failures} gap_us={actual_gap_us:?} elapsed_us={} error={error}", elapsed.as_micros()),
                         );
                         if failures > 3 {
                             log!(
                                 "daemon: driver stopped answering after {failures} consecutive ping failures"
                             );
+                            logging::event("watchdog.unresponsive", &format!("consecutive_failures={failures}"));
                             ping_failed.store(true, Ordering::Relaxed);
                             return;
                         }
                     }
                 }
+                let sleep_started = Instant::now();
                 std::thread::sleep(interval);
+                let sleep_elapsed = sleep_started.elapsed();
+                let sleep_delta_us = sleep_elapsed.abs_diff(interval).as_micros();
+                if diagnostics && sleep_delta_us > 20_000 {
+                    logging::event(
+                        "watchdog.scheduler_jitter",
+                        &format!("target_sleep_us={} actual_sleep_us={} delta_us={sleep_delta_us}", interval.as_micros(), sleep_elapsed.as_micros()),
+                    );
+                }
             }
+            logging::event("watchdog.thread_exit", "reason=stop_flag");
         })
     });
 
@@ -831,17 +878,38 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     let mut previous_repair_started: Option<Instant> = None;
     let mut repair_count = 0u64;
 
+    let mut loop_iterations = 0u64;
+    let mut next_diagnostic_heartbeat = Instant::now() + Duration::from_secs(30);
     loop {
+        let wait_started = Instant::now();
         let r = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
+        let wait_elapsed = wait_started.elapsed();
+        loop_iterations += 1;
+        if opts.diagnostics {
+            logging::event(
+                "daemon.loop_wait",
+                &format!("iteration={loop_iterations} wait_elapsed_us={} result={r:?}", wait_elapsed.as_micros()),
+            );
+        }
+        if wait_elapsed > Duration::from_millis(1100) {
+            logging::event(
+                "daemon.loop_stall",
+                &format!("iteration={loop_iterations} expected_wait_ms=1000 actual_wait_ms={} result={r:?}", wait_elapsed.as_millis()),
+            );
+            log!("WARNING: daemon control loop was delayed for {wait_elapsed:?}");
+        }
         if r == WAIT_OBJECT_0 {
             log!("daemon: stop requested");
+            logging::event("session.exit_reason", "reason=stop_event");
             break;
         } else if r.0 == WAIT_OBJECT_0.0 + 1 {
             log!("daemon: sunshine.exe exited");
+            logging::event("session.exit_reason", "reason=sunshine_process_exit");
             break;
         } else if r == WAIT_TIMEOUT {
             if ping_failed.load(Ordering::Relaxed) {
                 log!("daemon: driver stopped answering pings");
+                logging::event("session.exit_reason", "reason=driver_ping_failure");
                 break;
             }
             if let Some(active_guardian) = guardian.as_mut() {
@@ -890,6 +958,7 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
             // The daemon maintains exclusivity. The Guardian only restores the
             // saved topology if the daemon fails or the session stops.
             if opts.exclusive {
+                let topology_check_started = Instant::now();
                 match display::inspect_topology(
                     added.adapter_luid,
                     added.target_id,
@@ -898,6 +967,19 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                     opts.refresh_mhz,
                 ) {
                     Ok(topology) => {
+                        if opts.diagnostics {
+                            logging::event(
+                                "topology.check",
+                                &format!("elapsed_us={} repair_count={} {}", topology_check_started.elapsed().as_micros(), repair_count, topology.summary),
+                            );
+                        }
+                        if Instant::now() >= next_diagnostic_heartbeat {
+                            logging::event(
+                                "session.heartbeat",
+                                &format!("uptime_s={} iteration={} repair_count={} {}", session_started.elapsed().as_secs(), loop_iterations, repair_count, topology.summary),
+                            );
+                            next_diagnostic_heartbeat = Instant::now() + Duration::from_secs(30);
+                        }
                         topology_query_error_reported = false;
                         if last_observed_topology_signature.as_deref()
                             != Some(topology.signature.as_str())
@@ -927,6 +1009,10 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                                 log!(
                                     "exclusive: topology drift detected; starting repair #{repair_count}; interval_since_previous={interval_since_previous:?}"
                                 );
+                                logging::event(
+                                    "topology.repair_started",
+                                    &format!("repair_count={repair_count} interval_since_previous={interval_since_previous:?} observed={}", topology.summary),
+                                );
                                 let repair_started = Instant::now();
                                 match with_guardian_transition(
                                     guardian.as_ref(),
@@ -941,6 +1027,10 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                                             "exclusive: topology repair #{repair_count} completed in {:?}; physical displays disabled",
                                             repair_started.elapsed()
                                         );
+                                        logging::event(
+                                            "topology.repair_completed",
+                                            &format!("repair_count={repair_count} elapsed_us={} outcome=ok", repair_started.elapsed().as_micros()),
+                                        );
                                         exclusive_mismatch_since = None;
                                         last_exclusive_repair = None;
                                     }
@@ -949,12 +1039,17 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                                             "exclusive: topology repair #{repair_count} failed after {:?}: {error}",
                                             repair_started.elapsed()
                                         );
+                                        logging::event(
+                                            "topology.repair_completed",
+                                            &format!("repair_count={repair_count} elapsed_us={} outcome=error error={error}", repair_started.elapsed().as_micros()),
+                                        );
                                     }
                                 }
                             }
                         }
                     }
                     Err(error) => {
+                        logging::event("topology.check_failed", &format!("elapsed_us={} error={error}", topology_check_started.elapsed().as_micros()));
                         if !topology_query_error_reported {
                             log!("exclusive: cannot inspect active display topology: {error}");
                             topology_query_error_reported = true;
@@ -968,11 +1063,15 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
         }
     }
 
+    logging::event("session.teardown_started", &format!("uptime_s={} iterations={} repairs={repair_count}", session_started.elapsed().as_secs(), loop_iterations));
+    let teardown_started = Instant::now();
     teardown(&driver, &mut guardian);
+    logging::event("session.teardown_completed", &format!("elapsed_ms={} uptime_s={}", teardown_started.elapsed().as_millis(), session_started.elapsed().as_secs()));
     pinging.store(false, Ordering::Relaxed);
     if let Some(p) = pinger {
         let _ = p.join();
     }
+    logging::event("session.end", &format!("outcome=normal uptime_s={}", session_started.elapsed().as_secs()));
     Ok(())
 }
 
