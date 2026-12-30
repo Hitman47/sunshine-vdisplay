@@ -604,6 +604,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_inner(args: &[String]) -> Result<(), String> {
+    let startup_started = Instant::now();
     if args.len() != 3 {
         return Err("guardian expects <monitor-guid-hex> <session-hex> <daemon-pid>".into());
     }
@@ -731,7 +732,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         logging::event("guardian.ready_flush_failed", &format!("elapsed_us={} error={e}", ready_started.elapsed().as_micros()));
         e.to_string()
     })?;
-    logging::event("guardian.ready", &format!("startup_elapsed_ms={}", started.elapsed().as_millis()));
+    logging::event("guardian.ready", &format!("startup_elapsed_ms={}", startup_started.elapsed().as_millis()));
     crate::log!(
         "guardian: armed; hotkey {hotkey_name}; heartbeat timeout {}s; daemon PID {}",
         HEARTBEAT_TIMEOUT.as_secs(),
