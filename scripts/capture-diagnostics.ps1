@@ -26,6 +26,7 @@ New-Item -ItemType Directory -Path $sessionDir -Force | Out-Null
 
 $processCsv = Join-Path $sessionDir "process-samples.csv"
 $networkCsv = Join-Path $sessionDir "network-samples.csv"
+$tcpCsv = Join-Path $sessionDir "tcp-stack-samples.csv"
 $connectionCsv = Join-Path $sessionDir "network-connections.csv"
 $gpuCsv = Join-Path $sessionDir "gpu-engine-samples.csv"
 $collectorLog = Join-Path $sessionDir "collector.log"
@@ -36,9 +37,9 @@ $processNames = @(
     "Hydra", "HydraLauncher", "RecompLauncher", "nvcontainer"
 )
 
-$previousProcesses = @{}
-$previousAdapters = @{}
-$previousTcp = $null
+$script:previousProcesses = @{}
+$script:previousAdapters = @{}
+$script:previousTcp = $null
 $sampleCount = 0
 $startTime = Get-Date
 $lastSampleTime = Get-Date
@@ -82,8 +83,8 @@ function Get-ProcessSamples {
 
         $cpuOneCorePct = $null
         $cpuTotalPct = $null
-        if ($previousProcesses.ContainsKey($pidValue)) {
-            $previous = $previousProcesses[$pidValue]
+        if ($script:previousProcesses.ContainsKey($pidValue)) {
+            $previous = $script:previousProcesses[$pidValue]
             $elapsed = [Math]::Max(0.001, ($Now - $previous.Time).TotalSeconds)
             $cpuDelta = [Math]::Max(0.0, ($cpuSeconds - $previous.CpuSeconds))
             $cpuOneCorePct = [Math]::Round(100.0 * $cpuDelta / $elapsed, 2)
@@ -111,7 +112,7 @@ function Get-ProcessSamples {
         }
         Export-Row -Path $processCsv -Row $row
     }
-    $previousProcesses = $current
+    $script:previousProcesses = $current
 }
 
 function Get-NetworkSamples {
@@ -126,14 +127,14 @@ function Get-NetworkSamples {
             $sentRate = $null
             $receivedRate = $null
 
-            if ($previousAdapters.ContainsKey($name)) {
-                $previous = $previousAdapters[$name]
+            if ($script:previousAdapters.ContainsKey($name)) {
+                $previous = $script:previousAdapters[$name]
                 $elapsed = [Math]::Max(0.001, ($Now - $previous.Time).TotalSeconds)
                 $sentRate = [Math]::Round([Math]::Max(0, $sent - $previous.Sent) / $elapsed, 0)
                 $receivedRate = [Math]::Round([Math]::Max(0, $received - $previous.Received) / $elapsed, 0)
             }
 
-            $previousAdapters[$name] = [pscustomobject]@{
+            $script:previousAdapters[$name] = [pscustomobject]@{
                 Time = $Now
                 Sent = $sent
                 Received = $received
@@ -164,12 +165,12 @@ function Get-NetworkSamples {
         $failed = Get-SafeProperty $tcp "FailedConnectionAttempts"
         $resets = Get-SafeProperty $tcp "ResetConnections"
         $retransmitDelta = $null
-        if ($null -ne $previousTcp -and $null -ne $retransmitted) {
-            $retransmitDelta = [Math]::Max(0, [double]$retransmitted - [double]$previousTcp.Retransmitted)
+        if ($null -ne $script:previousTcp -and $null -ne $retransmitted) {
+            $retransmitDelta = [Math]::Max(0, [double]$retransmitted - [double]$script:previousTcp.Retransmitted)
         }
-        $previousTcp = [pscustomobject]@{ Retransmitted = $retransmitted }
+        $script:previousTcp = [pscustomobject]@{ Retransmitted = $retransmitted }
 
-        Export-Row -Path $networkCsv -Row ([pscustomobject]@{
+        Export-Row -Path $tcpCsv -Row ([pscustomobject]@{
             Timestamp = $Now.ToString("o")
             Sample = $sampleCount
             Adapter = "__TCP_STACK__"
@@ -330,16 +331,20 @@ function Save-SystemInventory {
         try { $inventory.VDisplayVersion = (& $VDisplayExe version 2>&1 | Out-String).Trim() } catch { }
         try { $inventory.VDisplayStatus = (& $VDisplayExe status 2>&1 | Out-String).Trim() } catch { }
 
-        $vdisplayDir = Split-Path -Parent $VDisplayExe
-        foreach ($fileName in @("vdisplay.log", "vdisplay-telemetry.jsonl", "vdisplay.log.old", "vdisplay-telemetry.jsonl.old")) {
-            $source = Join-Path $vdisplayDir $fileName
-            if (Test-Path -LiteralPath $source) {
-                Copy-Item -LiteralPath $source -Destination (Join-Path $sessionDir $fileName) -Force
-            }
-        }
     }
 
     $inventory | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+}
+
+function Save-VDisplayLogs {
+    if (-not (Test-Path -LiteralPath $VDisplayExe)) { return }
+    $vdisplayDir = Split-Path -Parent $VDisplayExe
+    foreach ($fileName in @("vdisplay.log", "vdisplay-telemetry.jsonl", "vdisplay.log.old", "vdisplay-telemetry.jsonl.old")) {
+        $source = Join-Path $vdisplayDir $fileName
+        if (Test-Path -LiteralPath $source) {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $sessionDir $fileName) -Force
+        }
+    }
 }
 
 function Save-SunshineLogs {
@@ -497,6 +502,7 @@ finally {
 
     Stop-EtwCapture
     Save-WindowsEvents
+    Save-VDisplayLogs
     Save-SunshineLogs
 
     $summary = [ordered]@{
