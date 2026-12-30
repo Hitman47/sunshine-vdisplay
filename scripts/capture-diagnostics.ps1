@@ -243,7 +243,7 @@ function Get-NetworkSamples {
 
     # Windows exposes TCP stack performance counters through the built-in
     # Win32_PerfFormattedData_Tcpip_TCPv4/TCPv6 CIM classes. There is no
-    # Get-NetTCPStatistics cmdlet in the inbox NetTCPIP module.
+    # dedicated TCP statistics cmdlet in the inbox NetTCPIP module.
     $tcpStatsFound = $false
     $tcpStatsErrors = @()
     foreach ($family in @("TCPv4", "TCPv6")) {
