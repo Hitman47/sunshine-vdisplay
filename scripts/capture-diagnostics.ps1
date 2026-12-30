@@ -40,7 +40,7 @@ $processNames = @(
 
 $script:previousProcesses = @{}
 $script:previousAdapters = @{}
-$script:previousTcp = $null
+$script:tcpStatsWarned = $false
 $script:nvidiaSmiWarned = $false
 $script:nvidiaSmi = $null
 $script:gpuCounterPaths = @()
@@ -241,37 +241,39 @@ function Get-NetworkSamples {
         Write-CollectorLog "WARN network adapter sampling failed: $($_.Exception.Message)"
     }
 
-    try {
-        $tcp = Get-NetTCPStatistics -ErrorAction Stop
-        $retransmitted = Get-SafeProperty -Object $tcp -Name "SegmentsRetransmitted"
-        $failed = Get-SafeProperty $tcp "FailedConnectionAttempts"
-        $resets = Get-SafeProperty $tcp "ResetConnections"
-        $retransmitDelta = $null
-        if ($null -ne $script:previousTcp -and $null -ne $retransmitted) {
-            $retransmitDelta = [Math]::Max(0, [double]$retransmitted - [double]$script:previousTcp.Retransmitted)
-        }
-        $script:previousTcp = [pscustomobject]@{ Retransmitted = $retransmitted }
+    # Windows exposes TCP stack performance counters through the built-in
+    # Win32_PerfFormattedData_Tcpip_TCPv4/TCPv6 CIM classes. There is no
+    # Get-NetTCPStatistics cmdlet in the inbox NetTCPIP module.
+    $tcpStatsFound = $false
+    $tcpStatsErrors = @()
+    foreach ($family in @("TCPv4", "TCPv6")) {
+        $className = "Win32_PerfFormattedData_Tcpip_$family"
+        try {
+            $tcpStats = Get-CimInstance -ClassName $className -ErrorAction Stop
+            if ($null -eq $tcpStats) { continue }
 
-        Export-Row -Path $tcpCsv -Row ([pscustomobject]@{
-            Timestamp = $Now.ToString("o")
-            Sample = $sampleCount
-            Adapter = "__TCP_STACK__"
-            SentBytesPerSec = $null
-            ReceivedBytesPerSec = $null
-            SentBytesTotal = $null
-            ReceivedBytesTotal = $null
-            InboundErrors = $null
-            OutboundErrors = $null
-            InboundDiscards = $null
-            OutboundDiscards = $null
-            TcpRetransmittedTotal = $retransmitted
-            TcpRetransmittedDelta = $retransmitDelta
-            TcpFailedConnectionAttempts = $failed
-            TcpResetConnections = $resets
-        })
+            $tcpStatsFound = $true
+            Export-Row -Path $tcpCsv -Row ([pscustomobject]@{
+                Timestamp = $Now.ToString("o")
+                Sample = $sampleCount
+                AddressFamily = $family
+                TcpSegmentsRetransmittedPerSec = (Get-SafeProperty -Object $tcpStats -Name "SegmentsRetransmittedPersec")
+                TcpSegmentsReceivedPerSec = (Get-SafeProperty -Object $tcpStats -Name "SegmentsReceivedPersec")
+                TcpSegmentsSentPerSec = (Get-SafeProperty -Object $tcpStats -Name "SegmentsSentPersec")
+                TcpConnectionFailuresTotal = (Get-SafeProperty -Object $tcpStats -Name "ConnectionFailures")
+                TcpConnectionsResetTotal = (Get-SafeProperty -Object $tcpStats -Name "ConnectionsReset")
+                TcpConnectionsEstablished = (Get-SafeProperty -Object $tcpStats -Name "ConnectionsEstablished")
+            })
+        }
+        catch {
+            $tcpStatsErrors += "${className}: $($_.Exception.Message)"
+        }
     }
-    catch {
-        Write-CollectorLog "WARN TCP statistics sampling failed: $($_.Exception.Message)"
+
+    if (-not $tcpStatsFound -and -not $script:tcpStatsWarned) {
+        $details = if ($tcpStatsErrors.Count -gt 0) { $tcpStatsErrors -join " | " } else { "No TCP performance data returned." }
+        Write-CollectorLog "WARN TCP performance counters unavailable: $details"
+        $script:tcpStatsWarned = $true
     }
 
     $sunshine = @(Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)
