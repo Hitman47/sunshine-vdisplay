@@ -441,7 +441,7 @@ pub fn wait_for_display_name(
     let result = wait_for_display_name_inner(adapter, target_id, timeout);
     crate::logging::event(
         "display.wait_for_target",
-        &format!("target_id={target_id} timeout_ms={} elapsed_ms={} outcome={}", timeout.as_millis(), started.elapsed().as_millis(), if result.is_ok() { "found" } else { "timeout_or_error" }),
+        &format!("target_id={target_id} timeout_ms={} elapsed_ms={} outcome={} error={:?}", timeout.as_millis(), started.elapsed().as_millis(), if result.is_ok() { "found" } else { "timeout_or_error" }, result.as_ref().err()),
     );
     result
 }
