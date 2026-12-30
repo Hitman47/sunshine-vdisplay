@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Instant;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -79,7 +80,10 @@ unsafe impl Sync for Driver {}
 
 impl Driver {
     pub fn open() -> Result<Self, String> {
+        let lookup_started = Instant::now();
         let path = find_device_path()?;
+        crate::logging::event("driver.device_interface_found", &format!("lookup_elapsed_us={}", lookup_started.elapsed().as_micros()));
+        let create_started = Instant::now();
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(path.as_ptr()),
@@ -91,12 +95,16 @@ impl Driver {
                 None,
             )
         }
-        .map_err(|e| format!("cannot open SudoVDA device: {e}"))?;
+        .map_err(|e| {
+            crate::logging::event("driver.open_failed", &format!("elapsed_us={} error={e}", create_started.elapsed().as_micros()));
+            format!("cannot open SudoVDA device: {e}")
+        })?;
+        crate::logging::event("driver.open", &format!("elapsed_us={}", create_started.elapsed().as_micros()));
         let driver = Driver { handle };
 
         let mut version = ProtocolVersion::default();
         driver
-            .ioctl(IOCTL_GET_PROTOCOL_VERSION, None::<&()>, Some(&mut version))
+            .ioctl("get_protocol_version", IOCTL_GET_PROTOCOL_VERSION, None::<&()>, Some(&mut version))
             .map_err(|e| format!("cannot query driver protocol version: {e}"))?;
         // Same rule as SUDOVDA::isProtocolCompatible
         if version.major != PROTOCOL_MAJOR || PROTOCOL_MINOR > version.minor {
@@ -110,31 +118,45 @@ impl Driver {
 
     fn ioctl<I, O>(
         &self,
+        operation: &'static str,
         code: u32,
         input: Option<&I>,
         output: Option<&mut O>,
     ) -> windows::core::Result<()> {
+        let input_bytes = if input.is_some() { size_of::<I>() } else { 0 };
+        let output_bytes = if output.is_some() { size_of::<O>() } else { 0 };
         let mut returned = 0u32;
-        unsafe {
+        let started = Instant::now();
+        let result = unsafe {
             DeviceIoControl(
                 self.handle,
                 code,
                 input.map(|i| i as *const I as *const c_void),
-                if input.is_some() {
-                    size_of::<I>() as u32
-                } else {
-                    0
-                },
+                input_bytes as u32,
                 output.map(|o| o as *mut O as *mut c_void),
-                if size_of::<O>() > 0 {
-                    size_of::<O>() as u32
-                } else {
-                    0
-                },
+                output_bytes as u32,
                 Some(&mut returned),
                 None,
             )
+        };
+        let elapsed = started.elapsed();
+        let outcome = match &result {
+            Ok(()) => "ok".to_string(),
+            Err(error) => format!("error:{error}"),
+        };
+        crate::logging::event(
+            "driver.ioctl",
+            &format!(
+                "operation={operation} code=0x{code:08X} input_bytes={input_bytes} output_bytes={output_bytes} returned_bytes={returned} elapsed_us={} outcome={outcome}",
+                elapsed.as_micros()
+            ),
+        );
+        if elapsed >= std::time::Duration::from_millis(100) {
+            crate::logging::write(&format!(
+                "WARNING: slow SudoVDA IOCTL {operation} took {elapsed:?} (code 0x{code:08X})"
+            ));
         }
+        result
     }
 
     pub fn add_display(
@@ -157,26 +179,28 @@ impl Driver {
         copy_cstr(&mut params.device_name, device_name);
         copy_cstr(&mut params.serial_number, serial);
         let mut out = AddOut::default();
-        self.ioctl(IOCTL_ADD_VIRTUAL_DISPLAY, Some(&params), Some(&mut out))?;
+        self.ioctl("add_virtual_display", IOCTL_ADD_VIRTUAL_DISPLAY, Some(&params), Some(&mut out))?;
+        crate::logging::event("driver.display_added", &format!("width={width} height={height} refresh_mhz={refresh_mhz} adapter_luid={:08X}:{:08X} target_id={}", out.adapter_luid.HighPart as u32, out.adapter_luid.LowPart, out.target_id));
         Ok(out)
     }
 
     pub fn remove_display(&self, guid: GUID) -> windows::core::Result<()> {
-        self.ioctl(IOCTL_REMOVE_VIRTUAL_DISPLAY, Some(&guid), None::<&mut ()>)
+        self.ioctl("remove_virtual_display", IOCTL_REMOVE_VIRTUAL_DISPLAY, Some(&guid), None::<&mut ()>)
     }
 
     pub fn set_render_adapter(&self, luid: LUID) -> windows::core::Result<()> {
-        self.ioctl(IOCTL_SET_RENDER_ADAPTER, Some(&luid), None::<&mut ()>)
+        self.ioctl("set_render_adapter", IOCTL_SET_RENDER_ADAPTER, Some(&luid), None::<&mut ()>)
     }
 
     pub fn watchdog(&self) -> windows::core::Result<Watchdog> {
         let mut out = Watchdog::default();
-        self.ioctl(IOCTL_GET_WATCHDOG, None::<&()>, Some(&mut out))?;
+        self.ioctl("get_watchdog", IOCTL_GET_WATCHDOG, None::<&()>, Some(&mut out))?;
+        crate::logging::event("driver.watchdog_state", &format!("timeout_s={} countdown_s={}", out.timeout, out.countdown));
         Ok(out)
     }
 
     pub fn ping(&self) -> windows::core::Result<()> {
-        self.ioctl(IOCTL_DRIVER_PING, None::<&()>, None::<&mut ()>)
+        self.ioctl("watchdog_ping", IOCTL_DRIVER_PING, None::<&()>, None::<&mut ()>)
     }
 }
 
