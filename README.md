@@ -99,6 +99,16 @@ Every daemon session writes two files beside vdisplay.exe (or to %TEMP% if the e
 
 The structured stream records SudoVDA IOCTL durations and outcomes, watchdog state and ping failures, Windows display-configuration query/apply timings, mode/primary/HDR/exclusive operations, topology changes and repairs, daemon-loop stalls, guardian/session transitions and teardown timing. The normal telemetry is intentionally low-volume. Add `--diagnostics` to also record each control-loop wait, per-second topology checks, watchdog ping intervals and scheduler jitter.
 
+Important event families:
+
+- `driver.ioctl`, `watchdog.ping_cycle`, `watchdog.scheduler_jitter`: driver call latency, ping cadence and scheduling delays.
+- `display.query_config`, `display.set_display_config`, `display.set_mode`, `display.set_hdr`: Windows display API latency, return codes and requested modes.
+- `topology.check`, `topology.repair_started`, `topology.repair_completed`: expected versus observed display topology and any automatic repairs.
+- `daemon.iteration_stall`, `daemon.loop_stall`: daemon scheduling delays, including time spent outside its wait call.
+- `guardian.*`, `session.exit_reason`: guardian heartbeat, recovery, transition-lock waits and the reason a session ended.
+
+The `seq` counter is per process; correlate daemon and guardian events using `wall_time`, `pid` and `elapsed_us`. Monotonic elapsed times are process-relative, not comparable directly across PIDs.
+
 Example Sunshine preparation command:
 
 ```
