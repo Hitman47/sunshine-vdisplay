@@ -926,8 +926,26 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
     let mut repair_count = 0u64;
 
     let mut loop_iterations = 0u64;
+    let mut previous_iteration_started: Option<Instant> = None;
     let mut next_diagnostic_heartbeat = Instant::now() + Duration::from_secs(30);
     loop {
+        let iteration_started = Instant::now();
+        if let Some(previous_started) = previous_iteration_started.replace(iteration_started) {
+            let iteration_elapsed = iteration_started.duration_since(previous_started);
+            if opts.diagnostics {
+                logging::event(
+                    "daemon.iteration_timing",
+                    &format!("iteration={} total_elapsed_ms={}", loop_iterations, iteration_elapsed.as_millis()),
+                );
+            }
+            if iteration_elapsed > Duration::from_millis(1250) {
+                logging::event(
+                    "daemon.iteration_stall",
+                    &format!("iteration={} expected_ms=1000 actual_ms={}", loop_iterations, iteration_elapsed.as_millis()),
+                );
+                log!("WARNING: daemon control-loop iteration took {iteration_elapsed:?}");
+            }
+        }
         let wait_started = Instant::now();
         let r = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
         let wait_elapsed = wait_started.elapsed();
