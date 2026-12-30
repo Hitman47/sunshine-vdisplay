@@ -84,7 +84,7 @@ pub fn daemon_objects() -> Result<(Handle, Handle), String> {
             let r = WaitForSingleObject(alive.0, 10_000);
             crate::logging::event(
                 "ipc.previous_daemon_wait",
-                &format!("wait_result=0x{:08X} elapsed_ms={}", r, wait_started.elapsed().as_millis()),
+                &format!("wait_result=0x{:08X} elapsed_ms={}", r.0, wait_started.elapsed().as_millis()),
             );
             if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
                 return Err("another vdisplay daemon is already running".into());
@@ -146,7 +146,7 @@ pub fn stop_daemon(timeout_ms: u32) -> Result<bool, String> {
             }
             other => Err(format!(
                 "timed out waiting for the vdisplay daemon to exit (wait=0x{:08X})",
-                other
+                other.0
             )),
         }
     };
