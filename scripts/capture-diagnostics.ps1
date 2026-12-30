@@ -43,6 +43,9 @@ $script:previousAdapters = @{}
 $script:previousTcp = $null
 $script:nvidiaSmiWarned = $false
 $script:nvidiaSmi = $null
+$script:gpuCounterPaths = @()
+$script:gpuCounterDiscoveryAttempted = $false
+$script:gpuCounterDiscoveryWarned = $false
 $sampleCount = 0
 $startTime = Get-Date
 $lastSampleTime = Get-Date
@@ -55,7 +58,8 @@ function Get-TargetProcesses {
     $topCpu = @(Get-Process -ErrorAction SilentlyContinue |
         Sort-Object -Property CPU -Descending |
         Select-Object -First 16)
-    @($named + $topCpu | Sort-Object -Property Id -Unique)
+    $combined = @($named) + @($topCpu)
+    $combined | Sort-Object -Property Id -Unique
 }
 
 function Write-CollectorLog {
@@ -261,6 +265,22 @@ function Get-GpuSamples {
     param([datetime]$Now)
 
     try {
+        if (-not $script:gpuCounterDiscoveryAttempted) {
+            $script:gpuCounterDiscoveryAttempted = $true
+            $gpuSets = @(Get-Counter -ListSet "GPU Engine" -ErrorAction Stop)
+            $script:gpuCounterPaths = @(
+                foreach ($set in $gpuSets) {
+                    foreach ($path in $set.PathsWithInstances) {
+                        if ($path -match "engtype_(3D|Copy|VideoEncode|VideoDecode)") {
+                            $path
+                        }
+                    }
+                }
+            ) | Select-Object -Unique
+        }
+
+        if ($script:gpuCounterPaths.Count -eq 0) { return }
+
         $targetPids = @(
             Get-TargetProcesses |
                 ForEach-Object { [int]$_.Id }
@@ -268,19 +288,7 @@ function Get-GpuSamples {
         if ($targetPids.Count -eq 0) { return }
 
         $targetPidPattern = "pid_(" + (($targetPids | ForEach-Object { [regex]::Escape([string]$_) }) -join "|") + ")(_|\\)"
-        $gpuSets = @(Get-Counter -ListSet * -ErrorAction Stop |
-            Where-Object { $_.CounterSetName -match "GPU Engine" })
-
-        $paths = @(
-            foreach ($set in $gpuSets) {
-                foreach ($path in $set.PathsWithInstances) {
-                    if ($path -match "engtype_(3D|Copy|VideoEncode|VideoDecode)" -and $path -match $targetPidPattern) {
-                        $path
-                    }
-                }
-            }
-        ) | Select-Object -Unique -First 64
-
+        $paths = @($script:gpuCounterPaths | Where-Object { $_ -match $targetPidPattern } | Select-Object -First 64)
         if ($paths.Count -eq 0) { return }
 
         $sample = Get-Counter -Counter $paths -MaxSamples 1 -ErrorAction Stop
@@ -295,7 +303,10 @@ function Get-GpuSamples {
         }
     }
     catch {
-        Write-CollectorLog "WARN GPU Engine counters unavailable: $($_.Exception.Message)"
+        if (-not $script:gpuCounterDiscoveryWarned) {
+            Write-CollectorLog "WARN GPU Engine counters unavailable: $($_.Exception.Message)"
+            $script:gpuCounterDiscoveryWarned = $true
+        }
     }
 }
 
@@ -457,7 +468,7 @@ function Start-EtwCapture {
     }
 
     $status = (& $wprExe -status 2>&1 | Out-String)
-    if ($status -notmatch "(?i)no profile|not recording|not running") {
+    if ($status -notmatch "(?is)\bno\b.*\bprofile\b|not recording|not running|no active recording") {
         Write-CollectorLog "WARN WPR status is ambiguous or a trace is already running; leaving WPR untouched. Status: $($status.Trim())"
         return
     }
