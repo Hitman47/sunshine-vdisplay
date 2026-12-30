@@ -51,6 +51,8 @@ $startTime = Get-Date
 $lastSampleTime = Get-Date
 $presentMonProcess = $null
 $wprStarted = $false
+$script:captureCompleted = $false
+$script:captureFailure = $null
 $wprExe = Join-Path $env:SystemRoot "System32\wpr.exe"
 
 function Get-TargetProcesses {
@@ -649,6 +651,12 @@ try {
             Start-Sleep -Seconds ([Math]::Min($SampleIntervalSeconds, [Math]::Max(1, [Math]::Floor($remaining))))
         }
     }
+    $script:captureCompleted = $true
+}
+catch {
+    $script:captureFailure = $_.Exception.ToString()
+    Write-CollectorLog "ERROR Capture aborted: $($_.Exception.Message)"
+    throw
 }
 finally {
     if ($null -ne $presentMonProcess -and -not $presentMonProcess.HasExited) {
@@ -670,10 +678,18 @@ finally {
         StartedAt = $startTime.ToString("o")
         FinishedAt = (Get-Date).ToString("o")
         DurationSecondsRequested = $DurationSeconds
+        DurationSecondsElapsed = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)
+        Completed = $script:captureCompleted
+        Failure = $script:captureFailure
         Samples = $sampleCount
         OutputDirectory = $sessionDir
         Files = @(Get-ChildItem -LiteralPath $sessionDir -File | Select-Object Name, Length)
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $sessionDir "capture-summary.json") -Encoding utf8
-    Write-CollectorLog "Capture finished. Review and share: $sessionDir"
+    if ($script:captureCompleted) {
+        Write-CollectorLog "Capture completed. Review and share: $sessionDir"
+    }
+    else {
+        Write-CollectorLog "Capture aborted; partial diagnostics saved: $sessionDir"
+    }
 }
