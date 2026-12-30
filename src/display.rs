@@ -66,11 +66,20 @@ impl Config {
         let flags = flags | QDC_VIRTUAL_MODE_AWARE;
         // The topology can change between the two calls. Keep retrying and preserve
         // the actual Win32 status instead of collapsing every failure into one message.
+        let query_started = Instant::now();
         let mut last_query_error = None;
-        for _ in 0..5 {
+        let mut attempts = 0u32;
+        for attempt in 1..=5 {
+            attempts = attempt;
             let (mut path_count, mut mode_count) = (0u32, 0u32);
+            let sizing_started = Instant::now();
             let r = unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+            let sizing_elapsed = sizing_started.elapsed();
             if r != ERROR_SUCCESS {
+                crate::logging::event(
+                    "display.query_buffer_sizes_failed",
+                    &format!("attempt={attempt} status={} elapsed_us={}", r.0, sizing_elapsed.as_micros()),
+                );
                 return Err(format!(
                     "GetDisplayConfigBufferSizes failed: {} (0x{:08X})",
                     r.0, r.0
@@ -79,6 +88,7 @@ impl Config {
 
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let query_call_started = Instant::now();
             let r = unsafe {
                 QueryDisplayConfig(
                     flags,
@@ -89,17 +99,46 @@ impl Config {
                     None,
                 )
             };
+            let query_call_elapsed = query_call_started.elapsed();
             if r == ERROR_SUCCESS {
                 paths.truncate(path_count as usize);
                 modes.truncate(mode_count as usize);
+                let total_elapsed = query_started.elapsed();
+                crate::logging::event(
+                    "display.query_config",
+                    &format!(
+                        "attempts={attempts} flags=0x{:08X} active_paths={} mode_records={} sizing_us={} query_us={} total_us={}",
+                        flags.0,
+                        path_count,
+                        mode_count,
+                        sizing_elapsed.as_micros(),
+                        query_call_elapsed.as_micros(),
+                        total_elapsed.as_micros()
+                    ),
+                );
                 return Ok(Config { paths, modes });
             }
 
+            crate::logging::event(
+                "display.query_config_retry",
+                &format!(
+                    "attempt={attempt} status={} flags=0x{:08X} paths={} modes={} query_us={}",
+                    r.0,
+                    flags.0,
+                    path_count,
+                    mode_count,
+                    query_call_elapsed.as_micros()
+                ),
+            );
             last_query_error = Some(r.0);
             sleep(Duration::from_millis(50));
         }
 
         let code = last_query_error.unwrap_or_default();
+        crate::logging::event(
+            "display.query_config_failed",
+            &format!("attempts={attempts} status={code} total_us={}", query_started.elapsed().as_micros()),
+        );
         Err(format!(
             "QueryDisplayConfig failed after 5 attempts: {} (0x{:08X})",
             code, code
@@ -107,6 +146,12 @@ impl Config {
     }
 
     pub fn apply(&mut self, extra: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), String> {
+        let started = Instant::now();
+        let active_paths = self.paths.iter()
+            .filter(|path| path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .count();
+        let path_count = self.paths.len();
+        let mode_count = self.modes.len();
         let r = unsafe {
             SetDisplayConfig(
                 Some(&self.paths),
@@ -114,6 +159,20 @@ impl Config {
                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | extra,
             )
         };
+        let elapsed = started.elapsed();
+        crate::logging::event(
+            "display.set_display_config",
+            &format!(
+                "status={r} elapsed_us={} paths={} active_paths={} modes={} extra_flags={extra:?}",
+                elapsed.as_micros(),
+                path_count,
+                active_paths,
+                mode_count
+            ),
+        );
+        if elapsed >= Duration::from_millis(100) {
+            log!("WARNING: SetDisplayConfig took {elapsed:?} (status {r})");
+        }
         if r == ERROR_SUCCESS.0 as i32 {
             Ok(())
         } else {
