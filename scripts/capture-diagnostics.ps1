@@ -155,6 +155,10 @@ function Get-NetworkSamples {
         $adapters = @(Get-NetAdapterStatistics -ErrorAction Stop)
         foreach ($adapter in $adapters) {
             $name = [string]$adapter.Name
+            $adapterDetails = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
+            $adapterStatus = if ($null -ne $adapterDetails) { [string]$adapterDetails.Status } else { $null }
+            $adapterLinkSpeed = if ($null -ne $adapterDetails) { [string]$adapterDetails.LinkSpeed } else { $null }
+            $adapterDescription = if ($null -ne $adapterDetails) { [string]$adapterDetails.InterfaceDescription } else { $null }
             $sent = [double]$adapter.SentBytes
             $received = [double]$adapter.ReceivedBytes
             $sentRate = $null
@@ -177,6 +181,9 @@ function Get-NetworkSamples {
                 Timestamp = $Now.ToString("o")
                 Sample = $sampleCount
                 Adapter = $name
+                AdapterStatus = $adapterStatus
+                LinkSpeed = $adapterLinkSpeed
+                InterfaceDescription = $adapterDescription
                 SentBytesPerSec = $sentRate
                 ReceivedBytesPerSec = $receivedRate
                 SentBytesTotal = $sent
@@ -519,7 +526,7 @@ function Stop-EtwCapture {
 
 function Save-WindowsEvents {
     $since = $startTime.AddMinutes(-2)
-    $providers = "Display|nvlddmkm|Kernel-PnP|DriverFrameworks-UserMode|WHEA-Logger|DxgKrnl"
+    $providers = "Display|nvlddmkm|Kernel-PnP|DriverFrameworks-UserMode|WHEA-Logger|DxgKrnl|NDIS|Netwtw|NetAdapter|Tcpip|WLAN-AutoConfig|NetworkProfile"
     try {
         $systemEvents = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; StartTime = $since } -ErrorAction SilentlyContinue |
             Where-Object { $_.ProviderName -match $providers })
