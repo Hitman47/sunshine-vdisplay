@@ -1384,6 +1384,7 @@ fn main() -> ExitCode {
                 }
             );
             println!("log: {}", logging::path().display());
+            println!("telemetry: {}", logging::telemetry_path().display());
             Ok(())
         }
         _ => {
