@@ -441,7 +441,7 @@ impl Guardian {
         if let Some(exit) = &status {
             logging::event(
                 "guardian.process_exit",
-                &format!("status={exit} elapsed_us={}", started.elapsed().as_micros()),
+                &format!("status={exit:?} elapsed_us={}", started.elapsed().as_micros()),
             );
         }
         if status.as_ref().is_some_and(|status| status.success()) {
@@ -789,16 +789,34 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 }
 
 fn acquire_restore_transition<'a>(mutex: &'a WinHandle, parent: &WinHandle) -> TransitionGuard<'a> {
+    let mut attempts = 0u64;
+    let started = Instant::now();
     loop {
+        attempts += 1;
+        let wait_started = Instant::now();
         match unsafe { WaitForSingleObject(mutex.raw(), TRANSITION_WAIT_MS) } {
-            WAIT_OBJECT_0 => return TransitionGuard { mutex },
+            WAIT_OBJECT_0 => {
+                logging::event(
+                    "guardian.transition_wait_complete",
+                    &format!("attempts={attempts} elapsed_ms={} outcome=acquired", started.elapsed().as_millis()),
+                );
+                return TransitionGuard { mutex };
+            }
             WAIT_ABANDONED_0 => {
                 crate::log!(
                     "guardian: daemon abandoned the transition mutex; guardian acquired ownership"
                 );
+                logging::event(
+                    "guardian.transition_wait_complete",
+                    &format!("attempts={attempts} elapsed_ms={} outcome=abandoned_acquired", started.elapsed().as_millis()),
+                );
                 return TransitionGuard { mutex };
             }
             WAIT_TIMEOUT => {
+                logging::event(
+                    "guardian.transition_wait_timeout",
+                    &format!("attempt={attempts} wait_ms={} total_wait_ms={}", wait_started.elapsed().as_millis(), started.elapsed().as_millis()),
+                );
                 if unsafe { WaitForSingleObject(parent.raw(), 0) } == WAIT_OBJECT_0 {
                     thread::sleep(Duration::from_millis(100));
                     continue;
@@ -806,14 +824,21 @@ fn acquire_restore_transition<'a>(mutex: &'a WinHandle, parent: &WinHandle) -> T
                 crate::log!(
                     "guardian: daemon held transition mutex for 5s; terminating it to prevent concurrent display changes"
                 );
+                logging::event(
+                    "guardian.daemon_termination_requested",
+                    &format!("transition_wait_ms={}", started.elapsed().as_millis()),
+                );
                 if unsafe { TerminateProcess(parent.raw(), GUARDIAN_TERMINATE_EXIT_CODE) } == 0 {
-                    crate::log!(
-                        "guardian: TerminateProcess failed: {}",
-                        std::io::Error::last_os_error()
-                    );
+                    let error = std::io::Error::last_os_error();
+                    crate::log!("guardian: TerminateProcess failed: {error}");
+                    logging::event("guardian.daemon_termination_failed", &format!("error={error}"));
                     thread::sleep(Duration::from_secs(1));
                 } else {
                     let waited = unsafe { WaitForSingleObject(parent.raw(), TRANSITION_WAIT_MS) };
+                    logging::event(
+                        "guardian.daemon_termination_wait",
+                        &format!("wait_result=0x{waited:08X} elapsed_ms={}", started.elapsed().as_millis()),
+                    );
                     if waited != WAIT_OBJECT_0 {
                         crate::log!(
                             "guardian: daemon termination is not yet confirmed (wait=0x{waited:08X})"
@@ -856,12 +881,14 @@ fn restore_until_verified(driver: &Driver, guid: GUID, snapshot: &Config) -> Res
     let mut attempt: u64 = 0;
     loop {
         attempt += 1;
+        let attempt_started = Instant::now();
         if guid == GUID::from_u128(0) {
             return match Config::query() {
                 Ok(current) if snapshot.same_active_layout(&current) => {
                     crate::log!(
                         "guardian: self-test topology verified unchanged; no display API changes made"
                     );
+                    logging::event("guardian.restore_attempt", &format!("attempt={attempt} elapsed_ms={} outcome=self_test_verified", attempt_started.elapsed().as_millis()));
                     Ok(())
                 }
                 Ok(current) => Err(format!(
@@ -887,6 +914,7 @@ fn restore_until_verified(driver: &Driver, guid: GUID, snapshot: &Config) -> Res
                 crate::log!(
                     "guardian: original display topology already verified (attempt {attempt})"
                 );
+                logging::event("guardian.restore_attempt", &format!("attempt={attempt} elapsed_ms={} outcome=already_restored", attempt_started.elapsed().as_millis()));
                 return Ok(());
             }
         }
@@ -907,6 +935,7 @@ fn restore_until_verified(driver: &Driver, guid: GUID, snapshot: &Config) -> Res
                 crate::log!(
                     "guardian: original display topology restored and verified (attempt {attempt})"
                 );
+                logging::event("guardian.restore_attempt", &format!("attempt={attempt} elapsed_ms={} outcome=restored", attempt_started.elapsed().as_millis()));
                 return Ok(());
             }
             Ok(current) => crate::log!(
@@ -917,6 +946,7 @@ fn restore_until_verified(driver: &Driver, guid: GUID, snapshot: &Config) -> Res
                 crate::log!("guardian: cannot verify topology after attempt {attempt}: {error}")
             }
         }
+        logging::event("guardian.restore_attempt", &format!("attempt={attempt} elapsed_ms={} outcome=not_verified", attempt_started.elapsed().as_millis()));
         thread::sleep(Duration::from_secs(1));
     }
 }
