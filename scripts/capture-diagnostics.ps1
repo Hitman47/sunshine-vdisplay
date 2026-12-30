@@ -201,7 +201,7 @@ function Get-NetworkSamples {
 
     try {
         $tcp = Get-NetTCPStatistics -ErrorAction Stop
-        $retransmitted = Get-SafeProperty $tcp "SegmentsRetransmitted"
+        $retransmitted = Get-SafeProperty -Object $tcp -Name "SegmentsRetransmitted"
         $failed = Get-SafeProperty $tcp "FailedConnectionAttempts"
         $resets = Get-SafeProperty $tcp "ResetConnections"
         $retransmitDelta = $null
