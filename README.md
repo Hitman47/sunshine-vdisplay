@@ -115,37 +115,21 @@ Example Sunshine preparation command:
 C:\Tools\vdisplay.exe start --exclusive --diagnostics --id Steamdeck-Exclusive-v3
 ```
 
-For a complete reproduction capture, start the PowerShell collector before connecting Moonlight:
+For a standard diagnostic test, run this **single script** before connecting Moonlight. It captures for **10 minutes by default**; no marker script or second PowerShell window is needed:
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 -DurationSeconds 300
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1
 ```
+
+The capture folder is printed at startup and created under the current directory in `diagnostics\`. The collector stops automatically after ten minutes and saves the logs and CSV files.
 
 The collector samples relevant processes plus the top CPU consumers, their CPU time, memory, handles and threads; Windows GPU Engine utilization; and, when `nvidia-smi` is available, GPU utilization, memory, encoder/decoder use, clocks, temperature and power. It records network-adapter throughput, link status/speed and errors/discards; system TCP retransmission deltas; Sunshine TCP/UDP endpoints; and relevant display, GPU, driver, WHEA and network events. It also collects relevant Windows System/Application events, the VDD log and JSONL telemetry, and any Sunshine log found in common locations.
 
-Optional deeper capture:
-
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\capture-diagnostics.ps1 `
-  -DurationSeconds 300 `
-  -PresentMonPath "C:\Tools\PresentMon.exe" `
-  -EnableWpr
-```
+Optional advanced capture (not needed for the standard test):
 
 `-PresentMonPath` starts PresentMon for Sunshine, DWM, Steam, Steam WebHelper, Hydra and RecompLauncher. `-EnableWpr` attempts a file-mode ETW capture using the available GeneralProfile, GPU and Network WPR profiles. WPR can require an elevated PowerShell session. Keep ETW captures short; their size and overhead depend on enabled profiles.
 
 The output directory contains separate CSVs for process, GPU Engine, NVIDIA-SMI, network adapter, TCP stack and connection samples, plus event exports, copied application logs, an inventory manifest and (when enabled) PresentMon CSV / WPR ETL. The collector does not modify display settings, driver configuration, HAGS or Sunshine settings.
-
-During a reproduction, add timestamped markers from a second PowerShell window when a relevant event occurs. This makes it possible to correlate your observations with the host measurements:
-
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\mark-diagnostic.ps1 `
-  -CaptureDirectory .\diagnostics\vdisplay-YYYYMMDD-HHMMSS `
-  -Label "Big Picture opened" `
-  -Notes "Moonlight started stuttering"
-```
-
-Useful labels include `Big Picture opened`, `visible freeze`, `stream disconnected`, `stream reconnected`, `Big Picture closed` and `game started`. The marker is written to `markers.csv` in the capture directory.
 
 Some fields may reveal private information: process window titles, machine/account name, adapter details, local/remote IP addresses, Sunshine logs and Windows event messages. Review the bundle before sharing it.
 
