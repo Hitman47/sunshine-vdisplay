@@ -280,7 +280,8 @@ function Get-GpuSamples {
     try {
         if (-not $script:gpuCounterDiscoveryAttempted) {
             $script:gpuCounterDiscoveryAttempted = $true
-            $gpuSets = @(Get-Counter -ListSet "GPU Engine" -ErrorAction Stop)
+            $gpuSets = @(Get-Counter -ListSet * -ErrorAction Stop |
+                Where-Object { $_.CounterSetName -match "(?i)GPU Engine|Moteur GPU" })
             $script:gpuCounterPaths = @(
                 foreach ($set in $gpuSets) {
                     foreach ($path in $set.PathsWithInstances) {
