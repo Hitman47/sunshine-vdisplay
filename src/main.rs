@@ -962,6 +962,10 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
             if let Some(active_guardian) = guardian.as_mut() {
                 match active_guardian.try_wait() {
                     Ok(Some(status)) => {
+                        logging::event(
+                            "session.exit_reason",
+                            &format!("reason=guardian_exit status={status:?} success={}", status.success()),
+                        );
                         if status.success() {
                             log!(
                                 "guardian: emergency restoration completed; ending exclusive session"
@@ -976,6 +980,7 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                     Ok(None) => {
                         match active_guardian.emergency_pending() {
                             Ok(true) => {
+                                logging::event("session.exit_reason", "reason=guardian_emergency_restore");
                                 log!(
                                     "guardian: emergency restoration requested; ending exclusive session"
                                 );
@@ -983,6 +988,7 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                             }
                             Ok(false) => {}
                             Err(error) => {
+                                logging::event("session.exit_reason", &format!("reason=guardian_emergency_state_error error={error}"));
                                 log!(
                                     "guardian: cannot inspect emergency state: {error}; ending exclusive session"
                                 );
@@ -990,11 +996,13 @@ fn run_daemon(opts: &Options) -> Result<(), String> {
                             }
                         }
                         if let Err(error) = active_guardian.heartbeat() {
+                            logging::event("session.exit_reason", &format!("reason=guardian_heartbeat_failed error={error}"));
                             log!("guardian: heartbeat failed: {error}; ending exclusive session");
                             break;
                         }
                     }
                     Err(error) => {
+                        logging::event("session.exit_reason", &format!("reason=guardian_process_status_error error={error}"));
                         log!(
                             "guardian: process status check failed: {error}; ending exclusive session"
                         );
