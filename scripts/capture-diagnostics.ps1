@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateRange(15, 3600)]
-    [int]$DurationSeconds = 300,
+    [int]$DurationSeconds = 600,
 
     [ValidateRange(1, 10)]
     [int]$SampleIntervalSeconds = 1,
