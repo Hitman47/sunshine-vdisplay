@@ -148,10 +148,10 @@ function Get-NetworkSamples {
                 ReceivedBytesPerSec = $receivedRate
                 SentBytesTotal = $sent
                 ReceivedBytesTotal = $received
-                InboundErrors = Get-SafeProperty $adapter "InboundPacketErrors"
-                OutboundErrors = Get-SafeProperty $adapter "OutboundPacketErrors"
-                InboundDiscards = Get-SafeProperty $adapter "InboundDiscardedPackets"
-                OutboundDiscards = Get-SafeProperty $adapter "OutboundDiscardedPackets"
+                InboundErrors = (Get-SafeProperty -Object $adapter -Name "InboundPacketErrors")
+                OutboundErrors = (Get-SafeProperty -Object $adapter -Name "OutboundPacketErrors")
+                InboundDiscards = (Get-SafeProperty -Object $adapter -Name "InboundDiscardedPackets")
+                OutboundDiscards = (Get-SafeProperty -Object $adapter -Name "OutboundDiscardedPackets")
             })
         }
     }
