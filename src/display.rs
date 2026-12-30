@@ -437,6 +437,20 @@ pub fn wait_for_display_name(
     target_id: u32,
     timeout: Duration,
 ) -> Result<String, String> {
+    let started = Instant::now();
+    let result = wait_for_display_name_inner(adapter, target_id, timeout);
+    crate::logging::event(
+        "display.wait_for_target",
+        &format!("target_id={target_id} timeout_ms={} elapsed_ms={} outcome={}", timeout.as_millis(), started.elapsed().as_millis(), if result.is_ok() { "found" } else { "timeout_or_error" }),
+    );
+    result
+}
+
+pub fn wait_for_display_name_inner(
+    adapter: LUID,
+    target_id: u32,
+    timeout: Duration,
+) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
     let mut last_query_error = None;
     let mut last_source_name_error = None;
@@ -582,6 +596,16 @@ pub fn deactivate_target_for_test(adapter: LUID, target_id: u32) -> Result<(), S
     }
 }
 pub fn activate_target(adapter: LUID, target_id: u32) -> Result<(), String> {
+    let started = Instant::now();
+    let result = activate_target_inner(adapter, target_id);
+    crate::logging::event(
+        "display.activate_target",
+        &format!("target_id={target_id} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn activate_target_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     if Config::query()?
         .path_index_by_target(adapter, target_id)
         .is_some()
@@ -859,6 +883,16 @@ pub fn wait_for_display_gone(adapter: LUID, target_id: u32, timeout: Duration) {
 /// Port of `VDISPLAY::changeDisplaySettings`: apply the integer refresh rate via the
 /// legacy API first, then the exact (fractional) rate via `SetDisplayConfig`.
 pub fn set_mode(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Result<(), String> {
+    let started = Instant::now();
+    let result = set_mode_inner(device, width, height, refresh_mhz);
+    crate::logging::event(
+        "display.set_mode",
+        &format!("device={device} requested={}x{}@{}mHz elapsed_ms={} outcome={} error={:?}", width, height, refresh_mhz, started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn set_mode_inner(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Result<(), String> {
     let wname = wide(device);
     let mut dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -923,6 +957,16 @@ pub fn set_mode(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Resu
 /// Makes the virtual display primary by shifting the desktop so its source sits at (0,0).
 /// (Apollo's legacy `ChangeDisplaySettingsEx(CDS_SET_PRIMARY)` approach fails on IddCx displays here.)
 pub fn set_primary(adapter: LUID, target_id: u32) -> Result<(), String> {
+    let started = Instant::now();
+    let result = set_primary_inner(adapter, target_id);
+    crate::logging::event(
+        "display.set_primary",
+        &format!("target_id={target_id} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn set_primary_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     let mut cfg = Config::query()?;
     let path = cfg
         .path_index_by_target(adapter, target_id)
@@ -1016,6 +1060,16 @@ pub fn inspect_topology(
 
 /// Deactivates every display except the virtual one, then verifies the resulting topology.
 pub fn make_exclusive(adapter: LUID, target_id: u32) -> Result<(), String> {
+    let started = Instant::now();
+    let result = make_exclusive_inner(adapter, target_id);
+    crate::logging::event(
+        "display.make_exclusive",
+        &format!("target_id={target_id} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn make_exclusive_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     let mut cfg = Config::query()?;
     let before = topology_diagnostic(&cfg, adapter, target_id);
     log!(
@@ -1091,6 +1145,16 @@ pub fn make_exclusive(adapter: LUID, target_id: u32) -> Result<(), String> {
 }
 
 pub fn set_hdr(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String> {
+    let started = Instant::now();
+    let result = set_hdr_inner(adapter, target_id, enable);
+    crate::logging::event(
+        "display.set_hdr",
+        &format!("target_id={target_id} enable={enable} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn set_hdr_inner(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String> {
     let mut state = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
@@ -1111,6 +1175,16 @@ pub fn set_hdr(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String
 
 /// Finds the LUID of a GPU by its DXGI description (e.g. "NVIDIA GeForce RTX 4090").
 pub fn find_adapter_luid(name: &str) -> Result<LUID, String> {
+    let started = Instant::now();
+    let result = find_adapter_luid_inner(name);
+    crate::logging::event(
+        "display.find_adapter",
+        &format!("requested_name={name} elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "found" } else { "not_found_or_error" }, result.as_ref().err()),
+    );
+    result
+}
+
+pub fn find_adapter_luid_inner(name: &str) -> Result<LUID, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
     let mut found = Vec::new();
