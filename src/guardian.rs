@@ -620,16 +620,38 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 
     // Capture the physical layout and prove that the recovery driver can be
     // opened before advertising READY to the daemon.
+    let snapshot_started = Instant::now();
     let snapshot = Config::query()
-        .map_err(|e| format!("cannot capture pre-exclusive display topology: {e}"))?;
-    let driver =
-        Driver::open().map_err(|e| format!("cannot open SudoVDA for emergency removal: {e}"))?;
+        .map_err(|e| {
+            logging::event("guardian.snapshot_failed", &format!("elapsed_ms={} error={e}", snapshot_started.elapsed().as_millis()));
+            format!("cannot capture pre-exclusive display topology: {e}")
+        })?;
+    logging::event(
+        "guardian.snapshot_captured",
+        &format!("elapsed_ms={} active_paths={}", snapshot_started.elapsed().as_millis(), snapshot.paths.len()),
+    );
+
+    let driver_started = Instant::now();
+    let driver = Driver::open().map_err(|e| {
+        logging::event("guardian.driver_open_failed", &format!("elapsed_ms={} error={e}", driver_started.elapsed().as_millis()));
+        format!("cannot open SudoVDA for emergency removal: {e}")
+    })?;
+    logging::event(
+        "guardian.driver_opened",
+        &format!("elapsed_ms={}", driver_started.elapsed().as_millis()),
+    );
+
+    let parent_open_started = Instant::now();
     let parent = unsafe {
         WinHandle::new(
             OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, daemon_pid),
             "OpenProcess(daemon)",
         )?
     };
+    logging::event(
+        "guardian.parent_handle_opened",
+        &format!("daemon_pid={daemon_pid} elapsed_us={}", parent_open_started.elapsed().as_micros()),
+    );
 
     let (heartbeat_name, restore_name, transition_name, emergency_name) = channel_names(session);
     let heartbeat_wide = wide(&heartbeat_name);
@@ -682,16 +704,34 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         }
     }
     let Some(hotkey_name) = selected_hotkey else {
+        let error = std::io::Error::last_os_error();
+        logging::event("guardian.hotkey_registration_failed", &format!("error={error}"));
         return Err(format!(
-            "cannot register any emergency hotkey fallback: {}",
-            std::io::Error::last_os_error()
+            "cannot register any emergency hotkey fallback: {error}"
         ));
     };
+    logging::event("guardian.hotkey_registered", &format!("hotkey={hotkey_name}"));
     let hotkey = HotkeyGuard(true);
-    let mut last_heartbeat = unbiased_interrupt_time()?;
+    let heartbeat_clock_started = Instant::now();
+    let mut last_heartbeat = unbiased_interrupt_time().map_err(|error| {
+        logging::event("guardian.heartbeat_clock_initialization_failed", &format!("elapsed_us={} error={error}", heartbeat_clock_started.elapsed().as_micros()));
+        error
+    })?;
+    logging::event(
+        "guardian.heartbeat_clock_initialized",
+        &format!("elapsed_us={}", heartbeat_clock_started.elapsed().as_micros()),
+    );
 
-    writeln!(std::io::stdout(), "READY").map_err(|e| e.to_string())?;
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let ready_started = Instant::now();
+    writeln!(std::io::stdout(), "READY").map_err(|e| {
+        logging::event("guardian.ready_write_failed", &format!("error={e}"));
+        e.to_string()
+    })?;
+    std::io::stdout().flush().map_err(|e| {
+        logging::event("guardian.ready_flush_failed", &format!("elapsed_us={} error={e}", ready_started.elapsed().as_micros()));
+        e.to_string()
+    })?;
+    logging::event("guardian.ready", &format!("startup_elapsed_ms={}", started.elapsed().as_millis()));
     crate::log!(
         "guardian: armed; hotkey {hotkey_name}; heartbeat timeout {}s; daemon PID {}",
         HEARTBEAT_TIMEOUT.as_secs(),
@@ -721,7 +761,10 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, POLL_INTERVAL_MS)
         };
         match wait {
-            WAIT_OBJECT_0 => break "daemon process exited",
+            WAIT_OBJECT_0 => {
+                logging::event("guardian.restore_triggered", "reason=daemon_process_exited");
+                break "daemon process exited";
+            },
             x if x == WAIT_OBJECT_0 + 1 => {
                 let previous_heartbeat = last_heartbeat;
                 last_heartbeat = match unbiased_interrupt_time() {
