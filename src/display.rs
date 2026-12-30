@@ -446,7 +446,7 @@ pub fn wait_for_display_name(
     result
 }
 
-pub fn wait_for_display_name_inner(
+fn wait_for_display_name_inner(
     adapter: LUID,
     target_id: u32,
     timeout: Duration,
@@ -605,7 +605,7 @@ pub fn activate_target(adapter: LUID, target_id: u32) -> Result<(), String> {
     result
 }
 
-pub fn activate_target_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
+fn activate_target_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     if Config::query()?
         .path_index_by_target(adapter, target_id)
         .is_some()
@@ -765,7 +765,12 @@ pub fn activate_target_inner(adapter: LUID, target_id: u32) -> Result<(), String
     }
     let topology_flags =
         SDC_TOPOLOGY_SUPPLIED | SDC_APPLY | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+    let topology_started = Instant::now();
     let topology_result = unsafe { SetDisplayConfig(Some(&paths), None, topology_flags) };
+    crate::logging::event(
+        "display.set_display_config_topology_supplied",
+        &format!("target_id={target_id} status={topology_result} paths={} elapsed_us={}", paths.len(), topology_started.elapsed().as_micros()),
+    );
 
     if topology_result != ERROR_SUCCESS.0 as i32 {
         if topology_result != 31 && topology_result != 87 {
@@ -827,8 +832,13 @@ pub fn activate_target_inner(adapter: LUID, target_id: u32) -> Result<(), String
             | SDC_APPLY
             | SDC_SAVE_TO_DATABASE
             | SDC_VIRTUAL_MODE_AWARE;
+        let fallback_started = Instant::now();
         let supplied_result =
             unsafe { SetDisplayConfig(Some(&fallback_paths), Some(&config.modes), supplied_flags) };
+        crate::logging::event(
+            "display.set_display_config_fallback",
+            &format!("target_id={target_id} status={supplied_result} paths={} modes={} elapsed_us={}", fallback_paths.len(), config.modes.len(), fallback_started.elapsed().as_micros()),
+        );
         if supplied_result != ERROR_SUCCESS.0 as i32 {
             return Err(format!(
                 "SetDisplayConfig topology activation failed ({topology_result}); supplied-configuration fallback failed: {supplied_result} (0x{:08X})",
@@ -892,7 +902,7 @@ pub fn set_mode(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Resu
     result
 }
 
-pub fn set_mode_inner(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Result<(), String> {
+fn set_mode_inner(device: &str, width: u32, height: u32, refresh_mhz: u32) -> Result<(), String> {
     let wname = wide(device);
     let mut dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -917,9 +927,15 @@ pub fn set_mode_inner(device: &str, width: u32, height: u32, refresh_mhz: u32) -
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         for hz in [target, alt] {
             dm.dmDisplayFrequency = hz;
+            let legacy_started = Instant::now();
             let r = unsafe {
                 ChangeDisplaySettingsExW(PCWSTR(wname.as_ptr()), Some(&dm), None, CDS_TYPE(0), None)
             };
+            let legacy_elapsed = legacy_started.elapsed();
+            crate::logging::event(
+                "display.change_display_settings",
+                &format!("device={device} width={width} height={height} refresh_hz={hz} result={r:?} elapsed_us={}", legacy_elapsed.as_micros()),
+            );
             if r == DISP_CHANGE_SUCCESSFUL {
                 log!("baseline mode {width}x{height}@{hz} applied to {device}");
                 break;
@@ -966,7 +982,7 @@ pub fn set_primary(adapter: LUID, target_id: u32) -> Result<(), String> {
     result
 }
 
-pub fn set_primary_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
+fn set_primary_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     let mut cfg = Config::query()?;
     let path = cfg
         .path_index_by_target(adapter, target_id)
@@ -1069,7 +1085,7 @@ pub fn make_exclusive(adapter: LUID, target_id: u32) -> Result<(), String> {
     result
 }
 
-pub fn make_exclusive_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
+fn make_exclusive_inner(adapter: LUID, target_id: u32) -> Result<(), String> {
     let mut cfg = Config::query()?;
     let before = topology_diagnostic(&cfg, adapter, target_id);
     log!(
@@ -1154,7 +1170,7 @@ pub fn set_hdr(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String
     result
 }
 
-pub fn set_hdr_inner(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String> {
+fn set_hdr_inner(adapter: LUID, target_id: u32, enable: bool) -> Result<(), String> {
     let mut state = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
@@ -1165,7 +1181,12 @@ pub fn set_hdr_inner(adapter: LUID, target_id: u32, enable: bool) -> Result<(), 
         ..Default::default()
     };
     state.Anonymous.value = enable as u32;
+    let started = Instant::now();
     let r = unsafe { DisplayConfigSetDeviceInfo(&state.header) };
+    crate::logging::event(
+        "display.set_advanced_color_state",
+        &format!("target_id={target_id} enable={enable} status={r} elapsed_us={}", started.elapsed().as_micros()),
+    );
     if r == 0 {
         Ok(())
     } else {
@@ -1184,7 +1205,7 @@ pub fn find_adapter_luid(name: &str) -> Result<LUID, String> {
     result
 }
 
-pub fn find_adapter_luid_inner(name: &str) -> Result<LUID, String> {
+fn find_adapter_luid_inner(name: &str) -> Result<LUID, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
     let mut found = Vec::new();
