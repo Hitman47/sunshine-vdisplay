@@ -92,9 +92,15 @@ function Get-ProcessSamples {
     $processes = @(Get-TargetProcesses)
     $current = @{}
     foreach ($process in $processes) {
-        $pidValue = [int]$process.Id
-        $cpuSeconds = 0.0
-        if ($null -ne $process.CPU) { $cpuSeconds = [double]$process.CPU }
+        try {
+            $pidValue = [int]$process.Id
+            $cpuSeconds = 0.0
+            if ($null -ne $process.CPU) { $cpuSeconds = [double]$process.CPU }
+        }
+        catch {
+            Write-CollectorLog "WARN process disappeared before CPU sampling."
+            continue
+        }
 
         $cpuOneCorePct = $null
         $cpuTotalPct = $null
