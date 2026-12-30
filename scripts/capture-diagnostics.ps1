@@ -29,23 +29,34 @@ $networkCsv = Join-Path $sessionDir "network-samples.csv"
 $tcpCsv = Join-Path $sessionDir "tcp-stack-samples.csv"
 $connectionCsv = Join-Path $sessionDir "network-connections.csv"
 $gpuCsv = Join-Path $sessionDir "gpu-engine-samples.csv"
+$nvidiaCsv = Join-Path $sessionDir "nvidia-smi-samples.csv"
 $collectorLog = Join-Path $sessionDir "collector.log"
 $manifestPath = Join-Path $sessionDir "manifest.json"
 
 $processNames = @(
-    "sunshine", "dwm", "WUDFHost", "steam", "steamwebhelper",
-    "Hydra", "HydraLauncher", "RecompLauncher", "nvcontainer"
+    "sunshine", "vdisplay", "dwm", "WUDFHost", "steam", "steamwebhelper",
+    "steamservice", "Hydra", "HydraLauncher", "RecompLauncher", "nvcontainer", "audiodg"
 )
 
 $script:previousProcesses = @{}
 $script:previousAdapters = @{}
 $script:previousTcp = $null
+$script:nvidiaSmiWarned = $false
+$script:nvidiaSmi = $null
 $sampleCount = 0
 $startTime = Get-Date
 $lastSampleTime = Get-Date
 $presentMonProcess = $null
 $wprStarted = $false
 $wprExe = Join-Path $env:SystemRoot "System32\wpr.exe"
+
+function Get-TargetProcesses {
+    $named = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
+    $topCpu = @(Get-Process -ErrorAction SilentlyContinue |
+        Sort-Object -Property CPU -Descending |
+        Select-Object -First 16)
+    @($named + $topCpu | Sort-Object -Property Id -Unique)
+}
 
 function Write-CollectorLog {
     param([string]$Message)
@@ -74,7 +85,7 @@ function Export-Row {
 function Get-ProcessSamples {
     param([datetime]$Now, [double]$IntervalSeconds)
 
-    $processes = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
+    $processes = @(Get-TargetProcesses)
     $current = @{}
     foreach ($process in $processes) {
         $pidValue = [int]$process.Id
@@ -251,7 +262,7 @@ function Get-GpuSamples {
 
     try {
         $targetPids = @(
-            Get-Process -Name $processNames -ErrorAction SilentlyContinue |
+            Get-TargetProcesses |
                 ForEach-Object { [int]$_.Id }
         )
         if ($targetPids.Count -eq 0) { return }
@@ -288,6 +299,50 @@ function Get-GpuSamples {
     }
 }
 
+function Get-NvidiaSamples {
+    param([datetime]$Now)
+
+    if (-not $script:nvidiaSmi) { return }
+
+    try {
+        $columns = @(
+            "timestamp", "name", "utilization.gpu", "utilization.memory",
+            "utilization.encoder", "utilization.decoder", "memory.used",
+            "memory.total", "temperature.gpu", "clocks.current.graphics",
+            "clocks.current.memory", "power.draw", "pstate"
+        )
+        $header = @(
+            "GpuTimestamp", "GpuName", "GpuUtilizationPct", "MemoryUtilizationPct",
+            "EncoderUtilizationPct", "DecoderUtilizationPct", "MemoryUsedMiB",
+            "MemoryTotalMiB", "TemperatureC", "GraphicsClockMHz",
+            "MemoryClockMHz", "PowerWatts", "PerformanceState"
+        )
+        $output = @(& $script:nvidiaSmi ("--query-gpu=" + ($columns -join ",")) "--format=csv,noheader,nounits" 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw ($output -join " ")
+        }
+
+        foreach ($line in $output) {
+            if ([string]::IsNullOrWhiteSpace([string]$line)) { continue }
+            $parsed = [string]$line | ConvertFrom-Csv -Header $header
+            $row = [ordered]@{
+                CollectorTimestamp = $Now.ToString("o")
+                Sample = $sampleCount
+            }
+            foreach ($column in $header) {
+                $row[$column] = $parsed.$column
+            }
+            Export-Row -Path $nvidiaCsv -Row ([pscustomobject]$row)
+        }
+    }
+    catch {
+        if (-not $script:nvidiaSmiWarned) {
+            Write-CollectorLog "WARN NVIDIA telemetry query failed: $($_.Exception.Message)"
+            $script:nvidiaSmiWarned = $true
+        }
+    }
+}
+
 function Save-SystemInventory {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = @(Get-CimInstance Win32_Processor)
@@ -301,6 +356,12 @@ function Save-SystemInventory {
     catch { }
 
     $powerPlan = (& powercfg.exe /getactivescheme 2>&1 | Out-String).Trim()
+
+    $script:nvidiaSmi = (Get-Command "nvidia-smi.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $script:nvidiaSmi) {
+        $defaultNvidiaSmi = Join-Path $env:ProgramFiles "NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+        if (Test-Path -LiteralPath $defaultNvidiaSmi) { $script:nvidiaSmi = $defaultNvidiaSmi }
+    }
 
     $inventory = [ordered]@{
         CapturedAt = (Get-Date).ToString("o")
@@ -337,6 +398,7 @@ function Save-SystemInventory {
         VDisplayVersion = $null
         VDisplayStatus = $null
         PresentMonPath = $PresentMonPath
+        NvidiaSmiPath = $script:nvidiaSmi
     }
 
     if (Test-Path -LiteralPath $VDisplayExe) {
@@ -514,6 +576,7 @@ try {
         Get-ProcessSamples -Now $sampleStarted -IntervalSeconds $interval
         Get-NetworkSamples -Now $sampleStarted -IntervalSeconds $interval
         Get-GpuSamples -Now $sampleStarted
+        Get-NvidiaSamples -Now $sampleStarted
         $lastSampleTime = $sampleStarted
 
         $remaining = ($deadline - (Get-Date)).TotalSeconds
