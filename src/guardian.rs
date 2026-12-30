@@ -185,6 +185,17 @@ impl Guardian {
     /// Starts and handshakes with the independent guardian. No display has been
     /// created or changed when this function returns an error.
     pub fn start(monitor_guid: GUID) -> Result<Self, String> {
+        let started = Instant::now();
+        logging::event("guardian.start_begin", &format!("monitor_guid={:032x}", monitor_guid.to_u128()));
+        let result = Self::start_inner(monitor_guid);
+        logging::event(
+            "guardian.start_complete",
+            &format!("elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "ready" } else { "error" }, result.as_ref().err()),
+        );
+        result
+    }
+
+    fn start_inner(monitor_guid: GUID) -> Result<Self, String> {
         let session_value = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| format!("system clock error: {e}"))?
@@ -328,6 +339,16 @@ impl Guardian {
     /// Acquires the shared topology-transition mutex without waiting. Hold the guard
     /// across every display API call that can alter the topology or virtual display.
     pub fn begin_transition(&self) -> Result<TransitionGuard<'_>, String> {
+        let started = Instant::now();
+        let result = self.begin_transition_inner();
+        logging::event(
+            "guardian.transition_lock",
+            &format!("elapsed_us={} outcome={} error={:?}", started.elapsed().as_micros(), if result.is_ok() { "acquired" } else { "denied_or_failed" }, result.as_ref().err()),
+        );
+        result
+    }
+
+    fn begin_transition_inner(&self) -> Result<TransitionGuard<'_>, String> {
         if self.emergency_pending()? {
             return Err("emergency restoration is already pending".into());
         }
@@ -387,23 +408,42 @@ impl Guardian {
     /// Must be called by the daemon's main control loop, not by a detached
     /// heartbeat thread. A hung daemon therefore stops feeding the guardian.
     pub fn heartbeat(&self) -> Result<(), String> {
+        let started = Instant::now();
         let ok = unsafe { SetEvent(self.heartbeat.raw()) };
-        if ok == 0 {
+        let result = if ok == 0 {
             Err(format!(
                 "cannot signal guardian heartbeat: {}",
                 std::io::Error::last_os_error()
             ))
         } else {
             Ok(())
+        };
+        let elapsed = started.elapsed();
+        if result.is_err() || elapsed >= Duration::from_millis(10) {
+            logging::event(
+                "guardian.heartbeat_signal",
+                &format!("elapsed_us={} outcome={} error={:?}", elapsed.as_micros(), if result.is_ok() { "ok" } else { "error" }, result.as_ref().err()),
+            );
         }
+        result
     }
 
     /// Returns Some(status) only after the guardian has completed restoration.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, String> {
+        let started = Instant::now();
         let status = self
             .child
             .try_wait()
-            .map_err(|e| format!("cannot inspect guardian process: {e}"))?;
+            .map_err(|e| {
+                logging::event("guardian.process_status_error", &format!("elapsed_us={} error={e}", started.elapsed().as_micros()));
+                format!("cannot inspect guardian process: {e}")
+            })?;
+        if let Some(exit) = &status {
+            logging::event(
+                "guardian.process_exit",
+                &format!("status={exit} elapsed_us={}", started.elapsed().as_micros()),
+            );
+        }
         if status.as_ref().is_some_and(|status| status.success()) {
             // A successful guardian exit occurs only after restoration was verified.
             self.completed = true;
@@ -414,6 +454,16 @@ impl Guardian {
     /// Requests restoration and does not return until the guardian reports that
     /// the original active topology was restored and verified.
     pub fn restore_and_wait(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        let result = self.restore_and_wait_inner();
+        logging::event(
+            "guardian.restore_and_wait",
+            &format!("elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "completed" } else { "error" }, result.as_ref().err()),
+        );
+        result
+    }
+
+    fn restore_and_wait_inner(&mut self) -> Result<(), String> {
         if !self.completed {
             let ok = unsafe { SetEvent(self.restore.raw()) };
             if ok == 0 {
@@ -440,6 +490,7 @@ impl Guardian {
 impl Drop for Guardian {
     fn drop(&mut self) {
         if !self.completed {
+            logging::event("guardian.drop_without_verified_restore", "requesting_best_effort_restore=true");
             // Best-effort fail-safe: if the daemon returns early or unwinds,
             // ask the still-independent guardian to restore. If the daemon is
             // then terminated, the guardian also observes its process handle.
@@ -542,6 +593,17 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    let started = Instant::now();
+    logging::event("guardian.process_start", &format!("args={args:?}"));
+    let result = run_inner(args);
+    logging::event(
+        "guardian.process_end",
+        &format!("elapsed_ms={} outcome={} error={:?}", started.elapsed().as_millis(), if result.is_ok() { "restored" } else { "error" }, result.as_ref().err()),
+    );
+    result
+}
+
+fn run_inner(args: &[String]) -> Result<(), String> {
     if args.len() != 3 {
         return Err("guardian expects <monitor-guid-hex> <session-hex> <daemon-pid>".into());
     }
@@ -661,13 +723,19 @@ fn run(args: &[String]) -> Result<(), String> {
         match wait {
             WAIT_OBJECT_0 => break "daemon process exited",
             x if x == WAIT_OBJECT_0 + 1 => {
+                let previous_heartbeat = last_heartbeat;
                 last_heartbeat = match unbiased_interrupt_time() {
                     Ok(now) => now,
                     Err(error) => {
                         crate::log!("guardian: cannot read heartbeat clock: {error}");
+                        logging::event("guardian.heartbeat_clock_error", &format!("error={error}"));
                         break 'guardian "heartbeat clock failure";
                     }
                 };
+                logging::event(
+                    "guardian.heartbeat_received",
+                    &format!("gap_ms={} timeout_ms={}", last_heartbeat.saturating_sub(previous_heartbeat).as_millis(), HEARTBEAT_TIMEOUT.as_millis()),
+                );
             }
             x if x == WAIT_OBJECT_0 + 2 => break "daemon requested restoration",
             WAIT_TIMEOUT => {}
@@ -691,21 +759,30 @@ fn run(args: &[String]) -> Result<(), String> {
                 break 'guardian "heartbeat clock failure";
             }
         };
-        if now.saturating_sub(last_heartbeat) >= HEARTBEAT_TIMEOUT {
+        let heartbeat_age = now.saturating_sub(last_heartbeat);
+        if heartbeat_age >= HEARTBEAT_TIMEOUT {
+            logging::event("guardian.heartbeat_timeout", &format!("age_ms={} timeout_ms={}", heartbeat_age.as_millis(), HEARTBEAT_TIMEOUT.as_millis()));
             break "daemon heartbeat timed out";
         }
     };
 
     crate::log!("guardian: restoration triggered: {restore_reason}");
+    logging::event("guardian.restore_triggered", &format!("reason={restore_reason}"));
+    let emergency_started = Instant::now();
     if unsafe { SetEvent(emergency.raw()) } == 0 {
-        crate::log!(
-            "guardian: failed to signal emergency event: {}",
-            std::io::Error::last_os_error()
-        );
+        let error = std::io::Error::last_os_error();
+        crate::log!("guardian: failed to signal emergency event: {error}");
+        logging::event("guardian.emergency_signal_failed", &format!("error={error}"));
+    } else {
+        logging::event("guardian.emergency_signalled", &format!("elapsed_us={}", emergency_started.elapsed().as_micros()));
     }
+    let transition_started = Instant::now();
     let _transition = acquire_restore_transition(&transition, &parent);
+    logging::event("guardian.transition_lock_acquired_for_restore", &format!("elapsed_ms={}", transition_started.elapsed().as_millis()));
     crate::log!("guardian: acquired topology-transition mutex; beginning restoration");
+    let restore_started = Instant::now();
     restore_until_verified(&driver, guid, &snapshot)?;
+    logging::event("guardian.restore_verified", &format!("elapsed_ms={}", restore_started.elapsed().as_millis()));
     drop(hotkey);
     crate::log!("guardian: restoration verified; guardian disarmed");
     Ok(())
