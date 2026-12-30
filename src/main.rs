@@ -1395,6 +1395,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            logging::event("command.failed", &format!("command={cmd} error={e}"));
             log!("error: {e}");
             ExitCode::FAILURE
         }
